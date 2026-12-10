@@ -1,0 +1,268 @@
+package mcpserver
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/samuelj1519/agent-bridge/internal/manager"
+	"github.com/samuelj1519/agent-bridge/internal/store"
+)
+
+type fakeAdapter struct {
+	mu       sync.Mutex
+	sessions []manager.Session
+	screen   string
+	sentText []string
+	sentKeys [][]string
+	subFn    func(manager.Event)
+	subReady chan struct{}
+}
+
+func (f *fakeAdapter) Kind() manager.Kind { return manager.KindHerdrCore }
+
+func (f *fakeAdapter) Discover(context.Context) ([]manager.Endpoint, error) {
+	return []manager.Endpoint{{Kind: manager.KindHerdrCore, ID: "fake-core", Address: "/tmp/fake.sock", Version: "0.1.20"}}, nil
+}
+
+func (f *fakeAdapter) ListSessions(context.Context, manager.Endpoint) ([]manager.Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]manager.Session, len(f.sessions))
+	copy(out, f.sessions)
+	return out, nil
+}
+
+func (f *fakeAdapter) SpawnSession(_ context.Context, ep manager.Endpoint, req manager.SpawnRequest) (manager.Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sess := manager.Session{
+		Manager:   manager.KindHerdrCore,
+		Endpoint:  ep.Address,
+		NativeID:  "t1",
+		Title:     req.Title,
+		Worker:    req.Labels["bridge.worker"],
+		Cwd:       req.Cwd,
+		State:     manager.StateWorking,
+		AttachCmd: "hc attach t1",
+		UpdatedAt: time.Now().UTC(),
+	}
+	f.sessions = append(f.sessions, sess)
+	return sess, nil
+}
+
+func (f *fakeAdapter) SendInput(_ context.Context, _ manager.Session, text string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sentText = append(f.sentText, text)
+	return nil
+}
+
+func (f *fakeAdapter) SendKeys(_ context.Context, _ manager.Session, keys []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sentKeys = append(f.sentKeys, keys)
+	return nil
+}
+
+func (f *fakeAdapter) Interrupt(context.Context, manager.Session, bool) error { return nil }
+
+func (f *fakeAdapter) ReadScreen(context.Context, manager.Session, int) (manager.ScreenSnapshot, error) {
+	f.mu.Lock()
+	text := f.screen
+	f.mu.Unlock()
+	return manager.ScreenSnapshot{
+		Text:       text,
+		ScreenHash: manager.HashScreen(text),
+		CapturedAt: time.Now().UTC(),
+	}, nil
+}
+
+func (f *fakeAdapter) Subscribe(ctx context.Context, _ manager.Endpoint, onEvent func(manager.Event)) error {
+	f.mu.Lock()
+	f.subFn = onEvent
+	ready := f.subReady
+	f.mu.Unlock()
+	if ready != nil {
+		close(ready)
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestHubEndToEndWorkflow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "bridge.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	fake := &fakeAdapter{
+		screen:   "Allow running `go test ./...`?\n[y/n]",
+		subReady: make(chan struct{}),
+	}
+	hub := NewHub(st, fake)
+	if n := hub.StartSubscriptions(ctx); n != 1 {
+		t.Fatalf("StartSubscriptions = %d; want 1", n)
+	}
+	<-fake.subReady
+
+	// 1. Start a worker from User Agent A (Codex).
+	started, err := hub.Start(ctx, StartInput{
+		Worker:    "codex",
+		Cwd:       "/tmp/repo",
+		Prompt:    "run unit tests",
+		UserAgent: "codex",
+	})
+	if err != nil || started.TaskID == "" || started.SessionID == "" {
+		t.Fatalf("Start = %+v, err=%v", started, err)
+	}
+
+	// 2. Send a follow-up with idempotency key and verify duplicate suppression.
+	s1, err := hub.Send(ctx, SendInput{SessionID: started.SessionID, Text: "focus on auth", IdempotencyKey: "k1"})
+	if err != nil || !s1.Sent || s1.Duplicate {
+		t.Fatalf("Send(1) = %+v, err=%v", s1, err)
+	}
+	s2, err := hub.Send(ctx, SendInput{SessionID: started.SessionID, Text: "focus on auth", IdempotencyKey: "k1"})
+	if err != nil || s2.Sent || !s2.Duplicate {
+		t.Fatalf("Send(dup) = %+v, err=%v", s2, err)
+	}
+
+	// 3. Watch wakes in real time when the manager pushes a needs_approval event.
+	watchDone := make(chan WatchOutput, 1)
+	go func() {
+		out, wErr := hub.Watch(ctx, WatchInput{TaskID: started.TaskID, TimeoutSec: 5})
+		if wErr != nil {
+			t.Errorf("Watch: %v", wErr)
+		}
+		watchDone <- out
+	}()
+	time.Sleep(20 * time.Millisecond)
+	fake.mu.Lock()
+	fn := fake.subFn
+	fake.mu.Unlock()
+	fn(manager.Event{
+		Manager:   manager.KindHerdrCore,
+		Endpoint:  "/tmp/fake.sock",
+		NativeID:  "t1",
+		Kind:      manager.EventStateChanged,
+		State:     manager.StateNeedsApproval,
+		Detail:    "Allow go test",
+		Timestamp: time.Now().UTC(),
+	})
+
+	watched := <-watchDone
+	if watched.TimedOut || watched.State != string(manager.StateNeedsApproval) || watched.ScreenHash == "" || watched.Alert == nil {
+		t.Fatalf("unexpected WatchOutput: %+v", watched)
+	}
+
+	// 4. Stale screen hash is rejected safely; matching hash succeeds.
+	if _, err := hub.Approve(ctx, ApproveInput{
+		SessionID:          started.SessionID,
+		Decision:           "approve_once",
+		ExpectedScreenHash: "stale-hash",
+	}); !errors.Is(err, manager.ErrScreenChanged) {
+		t.Fatalf("Approve(stale) err = %v; want ErrScreenChanged", err)
+	}
+
+	approved, err := hub.Approve(ctx, ApproveInput{
+		SessionID:          started.SessionID,
+		Decision:           "approve_once",
+		ExpectedScreenHash: watched.ScreenHash,
+	})
+	if err != nil || !approved.Applied {
+		t.Fatalf("Approve(valid) = %+v, err=%v", approved, err)
+	}
+
+	// 5. Save handoff note and simulate User Agent B (Antigravity) calling bridge_status.
+	if _, err := hub.Inspect(ctx, InspectInput{
+		SessionID:   started.SessionID,
+		HandoffNote: "Approved go test, waiting for pass",
+		UserAgent:   "antigravity",
+	}); err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+
+	status, err := hub.Status(ctx, StatusInput{TaskID: started.TaskID})
+	if err != nil || len(status.Tasks) != 1 || status.Tasks[0].HandoffSummary != "Approved go test, waiting for pass" {
+		t.Fatalf("Status after switch = %+v, err=%v", status, err)
+	}
+}
+
+func TestHTTPHandlerAuthAndMCPListTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "bridge.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	hub := NewHub(st, &fakeAdapter{screen: "ready"})
+	ts := httptest.NewServer(NewHTTPHandler(hub, "0.1.0-test", "secret-token"))
+	t.Cleanup(ts.Close)
+
+	// Unauthenticated /mcp must fail with 401.
+	resp, err := http.Get(ts.URL + "/mcp")
+	if err != nil {
+		t.Fatalf("GET /mcp: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("GET /mcp without token = %d; want 401", resp.StatusCode)
+	}
+
+	// /healthz returns 200.
+	hresp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	_ = hresp.Body.Close()
+	if hresp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz = %d; want 200", hresp.StatusCode)
+	}
+
+	// Real official MCP client connects with Bearer token and lists the 6 tools.
+	authClient := &http.Client{
+		Transport: bearerTransport{token: "secret-token", base: http.DefaultTransport},
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:   ts.URL + "/mcp",
+		HTTPClient: authClient,
+	}, nil)
+	if err != nil {
+		t.Fatalf("MCP client.Connect: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	tools, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	if len(tools.Tools) != 6 {
+		t.Fatalf("ListTools count = %d; want 6", len(tools.Tools))
+	}
+}
+
+type bearerTransport struct {
+	token string
+	base  http.RoundTripper
+}
+
+func (b bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Set("Authorization", "Bearer "+b.token)
+	return b.base.RoundTrip(clone)
+}

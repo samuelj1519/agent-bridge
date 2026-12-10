@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type failingWriter struct {
@@ -50,7 +52,6 @@ func TestRunSubcommands(t *testing.T) {
 		args    []string
 		wantErr error
 	}{
-		{"daemon stub", []string{"daemon"}, ErrNotImplemented},
 		{"status stub", []string{"status"}, ErrNotImplemented},
 		{"unknown command", []string{"bogus"}, ErrUnknownCommand},
 	} {
@@ -61,6 +62,27 @@ func TestRunSubcommands(t *testing.T) {
 				t.Fatalf("run(%v) error = %v; want %v", tc.args, err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestRunDaemonLifecycle(t *testing.T) {
+	tmp := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	var stdout bytes.Buffer
+	err := run(ctx, []string{
+		"daemon",
+		"--listen", "127.0.0.1:0",
+		"--db", filepath.Join(tmp, "bridge.sqlite"),
+		"--token-file", filepath.Join(tmp, "token"),
+		"--hc-socket", filepath.Join(tmp, "nonexistent.sock"),
+	}, &stdout)
+	if err != nil {
+		t.Fatalf("run(daemon) error = %v", err)
+	}
+	if !strings.Contains(stdout.String(), "agent-bridge daemon listening on http://127.0.0.1:") {
+		t.Fatalf("unexpected daemon output: %q", stdout.String())
 	}
 }
 

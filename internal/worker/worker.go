@@ -1,0 +1,240 @@
+// Package worker defines declarative worker profiles (codex, grok, agy) and
+// terminal screen cleaning / alert extraction utilities.
+package worker
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/samuelj1519/agent-bridge/internal/manager"
+)
+
+// ErrUnknownWorker indicates an unsupported worker agent name.
+var ErrUnknownWorker = errors.New("unknown worker")
+
+// Profile declares how to start a worker agent inside a terminal manager and
+// how to map standard approval decisions to terminal key sequences.
+type Profile struct {
+	Name        string
+	DisplayName string
+	Binary      string
+	BaseArgs    []string
+	PromptFlag  string // If empty, initial prompt is passed as positional argument.
+}
+
+// LaunchCommand builds the argv used by a manager to launch this worker interactively.
+func (p Profile) LaunchCommand(prompt string) []string {
+	argv := make([]string, 0, 1+len(p.BaseArgs)+2)
+	argv = append(argv, p.Binary)
+	argv = append(argv, p.BaseArgs...)
+	if trimmed := strings.TrimSpace(prompt); trimmed != "" {
+		if p.PromptFlag != "" {
+			argv = append(argv, p.PromptFlag, trimmed)
+		} else {
+			argv = append(argv, trimmed)
+		}
+	}
+	return argv
+}
+
+// ApprovalKeys maps a high-level decision to conservative default terminal keys.
+// Returns ok=false if the decision is unrecognized so callers never inject blind keystrokes.
+func (p Profile) ApprovalKeys(decision string) ([]string, bool) {
+	switch strings.ToLower(strings.TrimSpace(decision)) {
+	case "approve_once", "allow", "yes":
+		return []string{"y", "enter"}, true
+	case "approve_session", "allow_session", "always":
+		return []string{"a", "enter"}, true
+	case "deny", "reject", "no":
+		return []string{"n", "enter"}, true
+	default:
+		return nil, false
+	}
+}
+
+// Lookup resolves a built-in worker profile by name.
+func Lookup(name string) (Profile, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "codex":
+		return Profile{
+			Name:        "codex",
+			DisplayName: "Codex CLI",
+			Binary:      "codex",
+		}, nil
+	case "grok":
+		return Profile{
+			Name:        "grok",
+			DisplayName: "Grok CLI",
+			Binary:      "grok",
+		}, nil
+	case "agy", "antigravity":
+		return Profile{
+			Name:        "agy",
+			DisplayName: "Antigravity CLI",
+			Binary:      "agy",
+			PromptFlag:  "-i",
+		}, nil
+	default:
+		return Profile{}, fmt.Errorf("%w: %q (supported: codex, grok, agy)", ErrUnknownWorker, name)
+	}
+}
+
+// DetectFromCommand infers the worker kind from a terminal's argv.
+func DetectFromCommand(argv []string) string {
+	if len(argv) == 0 {
+		return "generic"
+	}
+	base := strings.ToLower(filepath.Base(argv[0]))
+	switch {
+	case base == "codex" || strings.HasPrefix(base, "codex-"):
+		return "codex"
+	case base == "grok" || strings.HasPrefix(base, "grok-"):
+		return "grok"
+	case base == "agy" || strings.Contains(base, "antigravity"):
+		return "agy"
+	case base == "claude":
+		return "claude"
+	default:
+		return "generic"
+	}
+}
+
+var (
+	oscPattern = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	csiPattern = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	escPattern = regexp.MustCompile(`\x1b[@-Z\\-_]`)
+)
+
+// CleanScreen strips ANSI escape sequences, normalizes carriage-return overwrites,
+// collapses excess blank lines, and returns at most the last maxLines non-noisy lines.
+func CleanScreen(raw string, maxLines int) string {
+	s := oscPattern.ReplaceAllString(raw, "")
+	s = csiPattern.ReplaceAllString(s, "")
+	s = escPattern.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+
+	rawLines := strings.Split(s, "\n")
+	cleaned := make([]string, 0, len(rawLines))
+	prevBlank := false
+	for _, line := range rawLines {
+		// Keep only text after the last bare '\r' (terminal progress overwrite).
+		if idx := strings.LastIndexByte(line, '\r'); idx >= 0 {
+			line = line[idx+1:]
+		}
+		line = strings.TrimRight(line, " \t")
+		if line == "" {
+			if prevBlank || len(cleaned) == 0 {
+				continue
+			}
+			prevBlank = true
+		} else {
+			prevBlank = false
+		}
+		cleaned = append(cleaned, line)
+	}
+	for len(cleaned) > 0 && cleaned[len(cleaned)-1] == "" {
+		cleaned = cleaned[:len(cleaned)-1]
+	}
+	if maxLines > 0 && len(cleaned) > maxLines {
+		cleaned = cleaned[len(cleaned)-maxLines:]
+	}
+	return strings.Join(cleaned, "\n")
+}
+
+// AlertCard is a compact, LLM- and human-friendly card for special events
+// (approval requests, input prompts, or failures).
+type AlertCard struct {
+	Kind        string   `json:"kind"`
+	Category    string   `json:"category,omitempty"`
+	Summary     string   `json:"summary"`
+	Excerpt     string   `json:"excerpt"`
+	Suggestions []string `json:"suggestions,omitempty"`
+}
+
+// ExtractAlert builds a structured alert card when a session needs attention or failed.
+// Returns nil for normal working/idle/exited-0 states.
+func ExtractAlert(state manager.State, cleanedScreen string, exitCode *int, nativeHint string) *AlertCard {
+	switch state {
+	case manager.StateNeedsApproval:
+		summary := strings.TrimSpace(nativeHint)
+		if summary == "" {
+			summary = "worker is waiting for permission approval"
+		}
+		return &AlertCard{
+			Kind:    "approval_required",
+			Summary: summary,
+			Excerpt: tailLines(cleanedScreen, 12),
+			Suggestions: []string{
+				"approve_once (allow once)",
+				"approve_session (allow for this session)",
+				"deny (reject)",
+				"or attach natively if options are non-standard",
+			},
+		}
+	case manager.StateNeedsInput:
+		summary := strings.TrimSpace(nativeHint)
+		if summary == "" {
+			summary = "worker is waiting for user input"
+		}
+		return &AlertCard{
+			Kind:        "input_required",
+			Summary:     summary,
+			Excerpt:     tailLines(cleanedScreen, 12),
+			Suggestions: []string{"send answer via bridge_send", "or attach natively"},
+		}
+	case manager.StateFailed:
+		return buildFailureAlert(cleanedScreen, exitCode, nativeHint)
+	default:
+		if exitCode != nil && *exitCode != 0 {
+			return buildFailureAlert(cleanedScreen, exitCode, nativeHint)
+		}
+		return nil
+	}
+}
+
+func buildFailureAlert(cleanedScreen string, exitCode *int, nativeHint string) *AlertCard {
+	lower := strings.ToLower(cleanedScreen + "\n" + nativeHint)
+	category := "process_crashed"
+	switch {
+	case strings.Contains(lower, "rate limit") || strings.Contains(lower, "429") ||
+		strings.Contains(lower, "unauthorized") || strings.Contains(lower, "401") ||
+		strings.Contains(lower, "api key") || strings.Contains(lower, "authentication"):
+		category = "api_or_auth_error"
+	case strings.Contains(lower, "connection refused") || strings.Contains(lower, "disconnected"):
+		category = "manager_disconnected"
+	}
+
+	summary := strings.TrimSpace(nativeHint)
+	if summary == "" {
+		if exitCode != nil {
+			summary = fmt.Sprintf("worker failed (exit code %d)", *exitCode)
+		} else {
+			summary = fmt.Sprintf("worker reported %s", category)
+		}
+	}
+	return &AlertCard{
+		Kind:     "failed",
+		Category: category,
+		Summary:  summary,
+		Excerpt:  tailLines(cleanedScreen, 20),
+		Suggestions: []string{
+			"inspect more lines via bridge_inspect",
+			"send a corrective instruction or restart the session",
+			"or attach natively to troubleshoot",
+		},
+	}
+}
+
+func tailLines(text string, n int) string {
+	if text == "" || n <= 0 {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) <= n {
+		return text
+	}
+	return strings.Join(lines[len(lines)-n:], "\n")
+}
