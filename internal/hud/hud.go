@@ -1,0 +1,155 @@
+// Package hud serves the embedded local Web HUD, SSE event stream, and macOS system notifications.
+package hud
+
+import (
+	"crypto/subtle"
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/samuelj1519/agent-bridge/internal/mcpserver"
+)
+
+//go:embed index.html
+var indexHTML []byte
+
+// Mount registers the Web HUD page and JSON/SSE API routes onto mux.
+func Mount(mux *http.ServeMux, hub *mcpserver.Hub, bearerToken string) {
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(indexHTML)
+	})
+
+	mux.Handle("/api/status", auth(bearerToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		out, err := hub.Status(r.Context(), mcpserver.StatusInput{
+			TaskID:     r.URL.Query().Get("task_id"),
+			OnlyAlerts: r.URL.Query().Get("only_alerts") == "1",
+		})
+		writeJSON(w, out, err)
+	})))
+
+	mux.Handle("/api/inspect", auth(bearerToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var in mcpserver.InspectInput
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&in); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		out, err := hub.Inspect(r.Context(), in)
+		writeJSON(w, out, err)
+	})))
+
+	mux.Handle("/api/send", auth(bearerToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var in mcpserver.SendInput
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&in); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		out, err := hub.Send(r.Context(), in)
+		writeJSON(w, out, err)
+	})))
+
+	mux.Handle("/api/approve", auth(bearerToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var in mcpserver.ApproveInput
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&in); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		out, err := hub.Approve(r.Context(), in)
+		writeJSON(w, out, err)
+	})))
+
+	mux.Handle("/api/events", auth(bearerToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		_, _ = fmt.Fprint(w, ": connected\n\n")
+		flusher.Flush()
+
+		ch, unsub := hub.SubscribeSignals()
+		defer unsub()
+
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				_, _ = fmt.Fprint(w, ": keepalive\n\n")
+				flusher.Flush()
+			case sig := <-ch:
+				data, err := json.Marshal(sig)
+				if err != nil {
+					continue
+				}
+				_, _ = fmt.Fprintf(w, "event: update\ndata: %s\n\n", data)
+				flusher.Flush()
+			}
+		}
+	})))
+}
+
+func auth(token string, next http.Handler) http.Handler {
+	expectedHeader := []byte("Bearer " + token)
+	expectedRaw := []byte(token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if token == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gotHeader := []byte(strings.TrimSpace(r.Header.Get("Authorization")))
+		if len(gotHeader) == len(expectedHeader) && subtle.ConstantTimeCompare(gotHeader, expectedHeader) == 1 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// Browser EventSource cannot set custom headers, so allow ?token= on loopback SSE.
+		if r.URL.Path == "/api/events" {
+			gotQuery := []byte(strings.TrimSpace(r.URL.Query().Get("token")))
+			if len(gotQuery) == len(expectedRaw) && subtle.ConstantTimeCompare(gotQuery, expectedRaw) == 1 {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, v any, err error) {
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error(), "data": v})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(v)
+}

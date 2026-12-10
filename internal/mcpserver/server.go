@@ -72,9 +72,16 @@ func NewMCPServer(hub *Hub, version string) *mcp.Server {
 	return srv
 }
 
-// NewHTTPHandler mounts /mcp (Streamable HTTP with localhost DNS-rebinding protection and Bearer auth)
-// and /healthz on an http.Handler.
+// NewHTTPHandler mounts /mcp, /hooks/event, and /healthz onto a fresh ServeMux.
 func NewHTTPHandler(hub *Hub, version, bearerToken string) http.Handler {
+	mux := http.NewServeMux()
+	Mount(mux, hub, version, bearerToken)
+	return mux
+}
+
+// Mount registers /mcp (Streamable HTTP with localhost DNS-rebinding protection and Bearer auth),
+// /hooks/event, and /healthz on mux.
+func Mount(mux *http.ServeMux, hub *Hub, version, bearerToken string) {
 	mcpServer := NewMCPServer(hub, version)
 	streamable := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return mcpServer
@@ -82,7 +89,6 @@ func NewHTTPHandler(hub *Hub, version, bearerToken string) http.Handler {
 		StreamKeepAlive: 15 * time.Second,
 	})
 
-	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "version": version})
@@ -106,7 +112,6 @@ func NewHTTPHandler(hub *Hub, version, bearerToken string) http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "session_id": sessionID})
 	})))
 	mux.Handle("/mcp", requireBearer(bearerToken, streamable))
-	return mux
 }
 
 func requireBearer(token string, next http.Handler) http.Handler {

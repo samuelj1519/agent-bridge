@@ -17,21 +17,28 @@ import (
 	"github.com/samuelj1519/agent-bridge/internal/worker"
 )
 
+// Signal is a real-time state notification emitted by Hub for watch waiters, SSE, and OS alerts.
+type Signal struct {
+	SessionID string        `json:"session_id"`
+	TaskID    string        `json:"task_id,omitempty"`
+	State     manager.State `json:"state"`
+	Detail    string        `json:"detail,omitempty"`
+}
+
 // Hub coordinates the local SQLite store, manager adapters, and live event fan-out.
 type Hub struct {
 	store    *store.Store
 	adapters map[manager.Kind]manager.Adapter
 
 	mu      sync.Mutex
-	waiters map[int]chan watchSignal
+	waiters map[int]chan Signal
 	nextID  int
 }
 
-type watchSignal struct {
-	SessionID string
-	TaskID    string
-	State     manager.State
-	Detail    string
+// SubscribeSignals returns a channel that receives live Signals until the returned cancel function is called.
+func (h *Hub) SubscribeSignals() (<-chan Signal, func()) {
+	id, ch := h.addWaiter()
+	return ch, func() { h.removeWaiter(id) }
 }
 
 // NewHub constructs a Hub backed by st and the given manager adapters.
@@ -45,7 +52,7 @@ func NewHub(st *store.Store, adapters ...manager.Adapter) *Hub {
 	return &Hub{
 		store:    st,
 		adapters: m,
-		waiters:  make(map[int]chan watchSignal),
+		waiters:  make(map[int]chan Signal),
 	}
 }
 
@@ -109,7 +116,7 @@ func (h *Hub) handleManagerEvent(ctx context.Context, ev manager.Event) {
 		Kind:        string(ev.Kind),
 		PayloadJSON: string(payload),
 	})
-	h.broadcast(watchSignal{
+	h.broadcast(Signal{
 		SessionID: sess.ID,
 		TaskID:    sess.TaskID,
 		State:     ev.State,
@@ -117,7 +124,7 @@ func (h *Hub) handleManagerEvent(ctx context.Context, ev manager.Event) {
 	})
 }
 
-func (h *Hub) broadcast(sig watchSignal) {
+func (h *Hub) broadcast(sig Signal) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, ch := range h.waiters {
@@ -128,12 +135,12 @@ func (h *Hub) broadcast(sig watchSignal) {
 	}
 }
 
-func (h *Hub) addWaiter() (int, chan watchSignal) {
+func (h *Hub) addWaiter() (int, chan Signal) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.nextID++
 	id := h.nextID
-	ch := make(chan watchSignal, 16)
+	ch := make(chan Signal, 16)
 	h.waiters[id] = ch
 	return id, ch
 }
@@ -653,7 +660,7 @@ func (h *Hub) IngestHookEvent(ctx context.Context, ev HookEvent) (string, error)
 		Kind:        "hook_" + string(st),
 		PayloadJSON: string(payload),
 	})
-	h.broadcast(watchSignal{
+	h.broadcast(Signal{
 		SessionID: sess.ID,
 		TaskID:    sess.TaskID,
 		State:     st,
@@ -715,7 +722,7 @@ func (h *Hub) findImmediateAlert(ctx context.Context, sessionID, taskID string) 
 		}
 		st := manager.State(s.State)
 		if st == manager.StateNeedsApproval || st == manager.StateNeedsInput || st == manager.StateFailed {
-			return h.buildWatchOutput(ctx, watchSignal{
+			return h.buildWatchOutput(ctx, Signal{
 				SessionID: s.ID,
 				TaskID:    s.TaskID,
 				State:     st,
@@ -725,7 +732,7 @@ func (h *Hub) findImmediateAlert(ctx context.Context, sessionID, taskID string) 
 	return WatchOutput{}, false
 }
 
-func (h *Hub) buildWatchOutput(ctx context.Context, sig watchSignal) WatchOutput {
+func (h *Hub) buildWatchOutput(ctx context.Context, sig Signal) WatchOutput {
 	out := WatchOutput{
 		SessionID: sig.SessionID,
 		TaskID:    sig.TaskID,

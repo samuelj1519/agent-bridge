@@ -19,7 +19,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/samuelj1519/agent-bridge/internal/hud"
+	"github.com/samuelj1519/agent-bridge/internal/manager/herdr"
 	"github.com/samuelj1519/agent-bridge/internal/manager/herdrcore"
+	"github.com/samuelj1519/agent-bridge/internal/manager/rex"
 	"github.com/samuelj1519/agent-bridge/internal/mcpserver"
 	"github.com/samuelj1519/agent-bridge/internal/store"
 )
@@ -92,6 +95,8 @@ func runDaemon(ctx context.Context, args []string, stdout io.Writer) error {
 	dbPath := fs.String("db", filepath.Join(defaultDir, "bridge.sqlite"), "SQLite WAL database path")
 	tokenPath := fs.String("token-file", filepath.Join(defaultDir, "token"), "path to 0600 bearer token file")
 	hcSocket := fs.String("hc-socket", "", "optional explicit herdr-core Unix socket path")
+	herdrSocket := fs.String("herdr-socket", "", "optional explicit herdr TUI Unix socket path")
+	noNotify := fs.Bool("no-notify", false, "disable native OS alert notifications")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parse daemon flags: %w", err)
 	}
@@ -110,13 +115,25 @@ func runDaemon(ctx context.Context, args []string, stdout io.Writer) error {
 	if strings.TrimSpace(*hcSocket) != "" {
 		hcAdapter.SocketPaths = []string{strings.TrimSpace(*hcSocket)}
 	}
-	hub := mcpserver.NewHub(st, hcAdapter)
-	subscribed := hub.StartSubscriptions(ctx)
+	herdrAdapter := &herdr.Adapter{}
+	if strings.TrimSpace(*herdrSocket) != "" {
+		herdrAdapter.SocketPaths = []string{strings.TrimSpace(*herdrSocket)}
+	}
+	rexAdapter := &rex.Adapter{}
 
-	handler := mcpserver.NewHTTPHandler(hub, buildVersion(), token)
+	hub := mcpserver.NewHub(st, hcAdapter, herdrAdapter, rexAdapter)
+	subscribed := hub.StartSubscriptions(ctx)
+	if !*noNotify {
+		hud.StartNotifier(ctx, hub, nil)
+	}
+
+	mux := http.NewServeMux()
+	mcpserver.Mount(mux, hub, buildVersion(), token)
+	hud.Mount(mux, hub, token)
+
 	srv := &http.Server{
 		Addr:              *listenAddr,
-		Handler:           handler,
+		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -126,6 +143,7 @@ func runDaemon(ctx context.Context, args []string, stdout io.Writer) error {
 		return fmt.Errorf("listen %s: %w", *listenAddr, err)
 	}
 	_, _ = fmt.Fprintf(stdout, "agent-bridge daemon listening on http://%s/mcp\n", ln.Addr().String())
+	_, _ = fmt.Fprintf(stdout, "web HUD: http://%s/\n", ln.Addr().String())
 	_, _ = fmt.Fprintf(stdout, "token file: %s\n", *tokenPath)
 	_, _ = fmt.Fprintf(stdout, "discovered managers: %d\n", subscribed)
 

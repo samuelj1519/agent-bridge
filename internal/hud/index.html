@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Agent Bridge HUD</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1117; --card: #161b22; --border: #30363d; --text: #e6edf3; --muted: #8b949e;
+      --accent: #58a6ff; --ok: #3fb950; --warn: #d29922; --err: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; background: var(--bg); color: var(--text); }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 14px 20px; border-bottom: 1px solid var(--border); background: #0b0f14; position: sticky; top: 0; z-index: 10; }
+    h1 { font-size: 16px; margin: 0; letter-spacing: 0.2px; }
+    main { max-width: 1080px; margin: 0 auto; padding: 18px 20px 48px; display: grid; gap: 18px; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .pill { font-size: 12px; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+    .pill.live { color: var(--ok); border-color: rgba(63,185,80,.4); }
+    .pill.needs_approval, .pill.needs_input { color: var(--warn); border-color: rgba(210,153,34,.5); background: rgba(210,153,34,.12); }
+    .pill.failed { color: var(--err); border-color: rgba(248,81,73,.5); background: rgba(248,81,73,.12); }
+    .pill.working { color: var(--accent); border-color: rgba(88,166,255,.4); }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; display: grid; gap: 10px; }
+    .card.alert { border-color: rgba(210,153,34,.65); }
+    .card.failed { border-color: rgba(248,81,73,.65); }
+    .section-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); margin: 0 0 6px; }
+    pre { margin: 0; padding: 10px 12px; background: #090d13; border: 1px solid var(--border); border-radius: 8px; overflow-x: auto; font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+    button { background: #21262d; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 11px; font-size: 12px; cursor: pointer; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #238636; border-color: #2ea043; }
+    button.danger { background: #b62324; border-color: #f85149; }
+    input[type="text"], input[type="password"] { background: #090d13; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 13px; min-width: 240px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .grid { display: grid; gap: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="row">
+      <h1>Agent Bridge HUD</h1>
+      <span id="conn" class="pill">Connecting</span>
+      <span id="mgrs" class="muted"></span>
+    </div>
+    <div class="row">
+      <button id="refreshBtn">Refresh</button>
+    </div>
+  </header>
+  <main>
+    <section id="authBox" class="card" style="display:none;">
+      <div class="row">
+        <strong>Enter Local Bridge Token</strong>
+        <span class="muted">from <code>~/.agent-bridge/token</code></span>
+      </div>
+      <div class="row">
+        <input id="tokenInput" type="password" placeholder="Paste bearer token" />
+        <button id="saveTokenBtn" class="primary">Connect</button>
+      </div>
+    </section>
+
+    <section id="alertsSection" style="display:none;">
+      <div class="section-title">Needs Attention (Approvals &amp; Failures)</div>
+      <div id="alerts" class="grid"></div>
+    </section>
+
+    <section>
+      <div class="section-title">Active Tasks</div>
+      <div id="tasks" class="grid"></div>
+    </section>
+
+    <section>
+      <div class="section-title">Worker Sessions</div>
+      <div id="sessions" class="grid"></div>
+    </section>
+  </main>
+
+  <script>
+    const state = { token: '', openScreens: {} };
+
+    function initToken() {
+      const hash = new URLSearchParams(location.hash.replace(/^#/, ''));
+      if (hash.get('token')) {
+        sessionStorage.setItem('ab_token', hash.get('token'));
+        history.replaceState(null, '', location.pathname);
+      }
+      state.token = sessionStorage.getItem('ab_token') || '';
+      document.getElementById('authBox').style.display = state.token ? 'none' : 'grid';
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        ...opts,
+        headers: {
+          'Authorization': 'Bearer ' + state.token,
+          'Content-Type': 'application/json',
+          ...(opts.headers || {})
+        }
+      });
+      if (res.status === 401) {
+        sessionStorage.removeItem('ab_token');
+        state.token = '';
+        document.getElementById('authBox').style.display = 'grid';
+        throw new Error('unauthorized');
+      }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      return data;
+    }
+
+    function esc(s) {
+      return String(s || '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    }
+
+    async function refresh() {
+      if (!state.token) return;
+      try {
+        const data = await api('/api/status');
+        document.getElementById('mgrs').textContent = (data.managers || []).join(' · ') || 'No managers discovered';
+        renderAlerts(data.sessions || []);
+        renderTasks(data.tasks || []);
+        renderSessions(data.sessions || []);
+      } catch (e) {
+        document.getElementById('conn').textContent = 'Error: ' + e.message;
+      }
+    }
+
+    function renderAlerts(sessions) {
+      const items = sessions.filter(s => s.alert || s.state === 'needs_approval' || s.state === 'needs_input' || s.state === 'failed');
+      const sec = document.getElementById('alertsSection');
+      const root = document.getElementById('alerts');
+      sec.style.display = items.length ? 'block' : 'none';
+      root.innerHTML = items.map(s => `
+        <div class="card ${s.state === 'failed' ? 'failed' : 'alert'}">
+          <div class="row" style="justify-content:space-between;">
+            <div class="row">
+              <strong>${esc(s.title || s.native_id)}</strong>
+              <span class="pill ${esc(s.state)}">${esc(s.state)}</span>
+              <span class="muted">${esc(s.manager)} · ${esc(s.worker)} · ${esc(s.cwd)}</span>
+            </div>
+            <button onclick="copyText('${esc(s.attach_cmd)}')">Copy: ${esc(s.attach_cmd)}</button>
+          </div>
+          ${s.alert ? `<div class="muted">${esc(s.alert.summary)}</div><pre>${esc(s.alert.excerpt)}</pre>` : ''}
+          ${s.state === 'needs_approval' ? `
+            <div class="row">
+              <button class="primary" onclick="approve('${esc(s.id)}','approve_once','${esc(s.screen_hash)}')">Approve Once</button>
+              <button onclick="approve('${esc(s.id)}','approve_session','${esc(s.screen_hash)}')">Approve Session</button>
+              <button class="danger" onclick="approve('${esc(s.id)}','deny','${esc(s.screen_hash)}')">Deny</button>
+            </div>` : ''}
+        </div>
+      `).join('');
+    }
+
+    function renderTasks(tasks) {
+      const root = document.getElementById('tasks');
+      if (!tasks.length) {
+        root.innerHTML = '<div class="muted">No active Bridge tasks yet. Start one from Antigravity, Codex, DeepSeek Harness, or CLI.</div>';
+        return;
+      }
+      root.innerHTML = tasks.map(t => `
+        <div class="card">
+          <div class="row" style="justify-content:space-between;">
+            <strong>${esc(t.title)}</strong>
+            <span class="muted">${esc(t.id)} · ${esc(t.last_user_agent || 'bridge')} · ${esc(t.workspace_dir)}</span>
+          </div>
+          <div class="muted">Goal: ${esc(t.goal)}</div>
+          ${t.handoff_summary ? `<div>Handoff: ${esc(t.handoff_summary)}</div>` : ''}
+        </div>
+      `).join('');
+    }
+
+    function renderSessions(sessions) {
+      const root = document.getElementById('sessions');
+      if (!sessions.length) {
+        root.innerHTML = '<div class="muted">No managed worker sessions discovered.</div>';
+        return;
+      }
+      root.innerHTML = sessions.map(s => `
+        <div class="card">
+          <div class="row" style="justify-content:space-between;">
+            <div class="row">
+              <strong>${esc(s.title || s.native_id)}</strong>
+              <span class="pill ${esc(s.state)}">${esc(s.state)}</span>
+              <span class="muted">${esc(s.manager)} / ${esc(s.native_id)} · ${esc(s.worker)}</span>
+            </div>
+            <div class="row">
+              <button onclick="inspectSession('${esc(s.id)}')">Inspect</button>
+              <button onclick="copyText('${esc(s.attach_cmd)}')">Copy Attach</button>
+              <button class="danger" onclick="stopSession('${esc(s.id)}')">Interrupt</button>
+            </div>
+          </div>
+          <div class="muted">${esc(s.cwd || '')}</div>
+          <div class="row">
+            <input id="send-${esc(s.id)}" type="text" placeholder="Send follow-up prompt..." />
+            <button onclick="sendPrompt('${esc(s.id)}')">Send</button>
+          </div>
+          <pre id="screen-${esc(s.id)}" style="display:${state.openScreens[s.id] ? 'block' : 'none'}">${esc(state.openScreens[s.id] || '')}</pre>
+        </div>
+      `).join('');
+    }
+
+    async function approve(sessionId, decision, hash) {
+      try {
+        await api('/api/approve', { method: 'POST', body: JSON.stringify({ session_id: sessionId, decision, expected_screen_hash: hash }) });
+        await refresh();
+      } catch (e) { alert('Approve failed: ' + e.message); await refresh(); }
+    }
+
+    async function inspectSession(sessionId) {
+      try {
+        const res = await api('/api/inspect', { method: 'POST', body: JSON.stringify({ session_id: sessionId, lines: 40 }) });
+        state.openScreens[sessionId] = res.screen || '(empty screen)';
+        const el = document.getElementById('screen-' + sessionId);
+        if (el) { el.textContent = state.openScreens[sessionId]; el.style.display = 'block'; }
+      } catch (e) { alert('Inspect failed: ' + e.message); }
+    }
+
+    async function sendPrompt(sessionId) {
+      const input = document.getElementById('send-' + sessionId);
+      const text = (input && input.value || '').trim();
+      if (!text) return;
+      try {
+        await api('/api/send', { method: 'POST', body: JSON.stringify({ session_id: sessionId, text }) });
+        input.value = '';
+        await refresh();
+      } catch (e) { alert('Send failed: ' + e.message); }
+    }
+
+    async function stopSession(sessionId) {
+      try {
+        await api('/api/inspect', { method: 'POST', body: JSON.stringify({ session_id: sessionId, stop: true }) });
+        await refresh();
+      } catch (e) { alert('Interrupt failed: ' + e.message); }
+    }
+
+    function copyText(txt) {
+      navigator.clipboard && navigator.clipboard.writeText(txt);
+    }
+
+    function connectSSE() {
+      if (!state.token) return;
+      const pill = document.getElementById('conn');
+      const es = new EventSource('/api/events?token=' + encodeURIComponent(state.token));
+      es.onopen = () => { pill.textContent = 'Live SSE'; pill.className = 'pill live'; };
+      es.addEventListener('update', () => refresh());
+      es.onerror = () => { pill.textContent = 'Reconnecting'; pill.className = 'pill'; };
+    }
+
+    document.getElementById('refreshBtn').onclick = refresh;
+    document.getElementById('saveTokenBtn').onclick = () => {
+      const tok = document.getElementById('tokenInput').value.trim();
+      if (!tok) return;
+      sessionStorage.setItem('ab_token', tok);
+      state.token = tok;
+      document.getElementById('authBox').style.display = 'none';
+      refresh();
+      connectSSE();
+    };
+
+    initToken();
+    if (state.token) { refresh(); connectSSE(); }
+  </script>
+</body>
+</html>

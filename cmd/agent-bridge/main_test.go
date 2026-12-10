@@ -99,7 +99,9 @@ func TestRunDaemonLifecycle(t *testing.T) {
 		"--listen", "127.0.0.1:0",
 		"--db", filepath.Join(tmp, "bridge.sqlite"),
 		"--token-file", filepath.Join(tmp, "token"),
-		"--hc-socket", filepath.Join(tmp, "nonexistent.sock"),
+		"--hc-socket", filepath.Join(tmp, "nonexistent-hc.sock"),
+		"--herdr-socket", filepath.Join(tmp, "nonexistent-herdr.sock"),
+		"--no-notify",
 	}, &stdout)
 	if err != nil {
 		t.Fatalf("run(daemon) error = %v", err)
