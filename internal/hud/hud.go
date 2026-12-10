@@ -124,7 +124,7 @@ func auth(token string, next http.Handler) http.Handler {
 	expectedRaw := []byte(token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if token == "" {
-			next.ServeHTTP(w, r)
+			http.Error(w, "server token not configured", http.StatusUnauthorized)
 			return
 		}
 		gotHeader := []byte(strings.TrimSpace(r.Header.Get("Authorization")))

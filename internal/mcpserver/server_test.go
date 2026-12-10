@@ -21,6 +21,7 @@ type fakeAdapter struct {
 	mu       sync.Mutex
 	sessions []manager.Session
 	screen   string
+	sendErr  error
 	sentText []string
 	sentKeys [][]string
 	subFn    func(manager.Event)
@@ -62,6 +63,9 @@ func (f *fakeAdapter) SpawnSession(_ context.Context, ep manager.Endpoint, req m
 func (f *fakeAdapter) SendInput(_ context.Context, _ manager.Session, text string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.sendErr != nil {
+		return f.sendErr
+	}
 	f.sentText = append(f.sentText, text)
 	return nil
 }
@@ -274,6 +278,100 @@ func TestHTTPHandlerAuthAndMCPListTools(t *testing.T) {
 	_ = hookResp.Body.Close()
 	if hookResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /hooks/event status = %d; want 200", hookResp.StatusCode)
+	}
+
+	// Verify invalid hook state is rejected.
+	badHookReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/hooks/event",
+		strings.NewReader(`{"native_id":"t1","state":"bogus_state"}`))
+	if err != nil {
+		t.Fatalf("NewRequest bad hook: %v", err)
+	}
+	badHookReq.Header.Set("Authorization", "Bearer secret-token")
+	badHookResp, err := http.DefaultClient.Do(badHookReq)
+	if err != nil {
+		t.Fatalf("POST bad /hooks/event: %v", err)
+	}
+	_ = badHookResp.Body.Close()
+	if badHookResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST bad /hooks/event status = %d; want 400", badHookResp.StatusCode)
+	}
+
+	// Verify DNS rebinding (non-loopback Host) and non-loopback Origin are blocked with 403.
+	rebindReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/healthz", nil)
+	if err != nil {
+		t.Fatalf("NewRequest rebind: %v", err)
+	}
+	rebindReq.Host = "evil.example:4792"
+	rebindResp, err := http.DefaultClient.Do(rebindReq)
+	if err != nil {
+		t.Fatalf("GET rebind: %v", err)
+	}
+	_ = rebindResp.Body.Close()
+	if rebindResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("rebind Host status = %d; want 403", rebindResp.StatusCode)
+	}
+
+	originReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/healthz", nil)
+	if err != nil {
+		t.Fatalf("NewRequest origin: %v", err)
+	}
+	originReq.Header.Set("Origin", "https://evil.example")
+	originResp, err := http.DefaultClient.Do(originReq)
+	if err != nil {
+		t.Fatalf("GET origin: %v", err)
+	}
+	_ = originResp.Body.Close()
+	if originResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("evil Origin status = %d; want 403", originResp.StatusCode)
+	}
+}
+
+func TestInspectApproveHashParityAndSendRollback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "bridge.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	// 35-line screen (> approvalHashLines=25) with a [y/n] prompt at the bottom.
+	var lines []string
+	for i := 0; i < 33; i++ {
+		lines = append(lines, "build log line")
+	}
+	lines = append(lines, "Allow running `go test ./...`?", "[y/n]")
+	fake := &fakeAdapter{screen: strings.Join(lines, "\n")}
+	hub := NewHub(st, fake)
+
+	started, err := hub.Start(ctx, StartInput{Worker: "codex", Cwd: "/tmp/repo", Prompt: "test"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Inspect(lines=40) hash must match Approve(25 lines).
+	insp, err := hub.Inspect(ctx, InspectInput{SessionID: started.SessionID, Lines: 40})
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if approved, err := hub.Approve(ctx, ApproveInput{
+		SessionID:          started.SessionID,
+		Decision:           "approve_once",
+		ExpectedScreenHash: insp.ScreenHash,
+	}); err != nil || !approved.Applied {
+		t.Fatalf("Approve using Inspect hash failed: out=%+v err=%v", approved, err)
+	}
+
+	// Transient SendInput error must release idempotency_key so retry succeeds.
+	fake.sendErr = errors.New("socket busy")
+	if _, err := hub.Send(ctx, SendInput{SessionID: started.SessionID, Text: "retry me", IdempotencyKey: "k-retry"}); err == nil {
+		t.Fatal("expected transient Send error")
+	}
+	fake.sendErr = nil
+	res, err := hub.Send(ctx, SendInput{SessionID: started.SessionID, Text: "retry me", IdempotencyKey: "k-retry"})
+	if err != nil || !res.Sent || res.Duplicate {
+		t.Fatalf("retry Send after transient error = %+v, err=%v; want Sent=true Duplicate=false", res, err)
 	}
 }
 

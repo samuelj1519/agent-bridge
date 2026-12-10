@@ -43,7 +43,7 @@
       <span id="mgrs" class="muted"></span>
     </div>
     <div class="row">
-      <button id="refreshBtn">Refresh</button>
+      <button id="refreshBtn" type="button">Refresh</button>
     </div>
   </header>
   <main>
@@ -54,7 +54,7 @@
       </div>
       <div class="row">
         <input id="tokenInput" type="password" placeholder="Paste bearer token" />
-        <button id="saveTokenBtn" class="primary">Connect</button>
+        <button id="saveTokenBtn" class="primary" type="button">Connect</button>
       </div>
     </section>
 
@@ -75,7 +75,7 @@
   </main>
 
   <script>
-    const state = { token: '', openScreens: {} };
+    const state = { token: '', openScreens: {}, drafts: {}, es: null };
 
     function initToken() {
       const hash = new URLSearchParams(location.hash.replace(/^#/, ''));
@@ -99,6 +99,7 @@
       if (res.status === 401) {
         sessionStorage.removeItem('ab_token');
         state.token = '';
+        if (state.es) { state.es.close(); state.es = null; }
         document.getElementById('authBox').style.display = 'grid';
         throw new Error('unauthorized');
       }
@@ -108,11 +109,20 @@
     }
 
     function esc(s) {
-      return String(s || '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+      return String(s || '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    function captureDrafts() {
+      document.querySelectorAll('input[data-draft-session]').forEach(el => {
+        state.drafts[el.dataset.draftSession] = el.value;
+      });
     }
 
     async function refresh() {
       if (!state.token) return;
+      captureDrafts();
       try {
         const data = await api('/api/status');
         document.getElementById('mgrs').textContent = (data.managers || []).join(' · ') || 'No managers discovered';
@@ -137,14 +147,14 @@
               <span class="pill ${esc(s.state)}">${esc(s.state)}</span>
               <span class="muted">${esc(s.manager)} · ${esc(s.worker)} · ${esc(s.cwd)}</span>
             </div>
-            <button onclick="copyText('${esc(s.attach_cmd)}')">Copy: ${esc(s.attach_cmd)}</button>
+            <button type="button" data-action="copy" data-copy="${esc(s.attach_cmd)}">Copy: ${esc(s.attach_cmd)}</button>
           </div>
           ${s.alert ? `<div class="muted">${esc(s.alert.summary)}</div><pre>${esc(s.alert.excerpt)}</pre>` : ''}
           ${s.state === 'needs_approval' ? `
             <div class="row">
-              <button class="primary" onclick="approve('${esc(s.id)}','approve_once','${esc(s.screen_hash)}')">Approve Once</button>
-              <button onclick="approve('${esc(s.id)}','approve_session','${esc(s.screen_hash)}')">Approve Session</button>
-              <button class="danger" onclick="approve('${esc(s.id)}','deny','${esc(s.screen_hash)}')">Deny</button>
+              <button type="button" class="primary" data-action="approve" data-session="${esc(s.id)}" data-decision="approve_once" data-hash="${esc(s.screen_hash)}">Approve Once</button>
+              <button type="button" data-action="approve" data-session="${esc(s.id)}" data-decision="approve_session" data-hash="${esc(s.screen_hash)}">Approve Session</button>
+              <button type="button" class="danger" data-action="approve" data-session="${esc(s.id)}" data-decision="deny" data-hash="${esc(s.screen_hash)}">Deny</button>
             </div>` : ''}
         </div>
       `).join('');
@@ -183,63 +193,71 @@
               <span class="muted">${esc(s.manager)} / ${esc(s.native_id)} · ${esc(s.worker)}</span>
             </div>
             <div class="row">
-              <button onclick="inspectSession('${esc(s.id)}')">Inspect</button>
-              <button onclick="copyText('${esc(s.attach_cmd)}')">Copy Attach</button>
-              <button class="danger" onclick="stopSession('${esc(s.id)}')">Interrupt</button>
+              <button type="button" data-action="inspect" data-session="${esc(s.id)}">Inspect</button>
+              <button type="button" data-action="copy" data-copy="${esc(s.attach_cmd)}">Copy Attach</button>
+              <button type="button" class="danger" data-action="stop" data-session="${esc(s.id)}">Interrupt</button>
             </div>
           </div>
           <div class="muted">${esc(s.cwd || '')}</div>
           <div class="row">
-            <input id="send-${esc(s.id)}" type="text" placeholder="Send follow-up prompt..." />
-            <button onclick="sendPrompt('${esc(s.id)}')">Send</button>
+            <input type="text" data-draft-session="${esc(s.id)}" value="${esc(state.drafts[s.id] || '')}" placeholder="Send follow-up prompt..." />
+            <button type="button" data-action="send" data-session="${esc(s.id)}">Send</button>
           </div>
-          <pre id="screen-${esc(s.id)}" style="display:${state.openScreens[s.id] ? 'block' : 'none'}">${esc(state.openScreens[s.id] || '')}</pre>
+          <pre data-screen-session="${esc(s.id)}" style="display:${state.openScreens[s.id] ? 'block' : 'none'}">${esc(state.openScreens[s.id] || '')}</pre>
         </div>
       `).join('');
     }
 
-    async function approve(sessionId, decision, hash) {
+    document.addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('button[data-action]');
+      if (!btn) return;
+      const action = btn.dataset.action;
+      const sessionId = btn.dataset.session || '';
       try {
-        await api('/api/approve', { method: 'POST', body: JSON.stringify({ session_id: sessionId, decision, expected_screen_hash: hash }) });
+        if (action === 'copy') {
+          if (navigator.clipboard) await navigator.clipboard.writeText(btn.dataset.copy || '');
+        } else if (action === 'approve') {
+          await api('/api/approve', {
+            method: 'POST',
+            body: JSON.stringify({
+              session_id: sessionId,
+              decision: btn.dataset.decision,
+              expected_screen_hash: btn.dataset.hash
+            })
+          });
+          await refresh();
+        } else if (action === 'inspect') {
+          const res = await api('/api/inspect', {
+            method: 'POST',
+            body: JSON.stringify({ session_id: sessionId, lines: 40 })
+          });
+          state.openScreens[sessionId] = res.screen || '(empty screen)';
+          const el = document.querySelector(`pre[data-screen-session="${CSS.escape(sessionId)}"]`);
+          if (el) { el.textContent = state.openScreens[sessionId]; el.style.display = 'block'; }
+        } else if (action === 'send') {
+          const input = document.querySelector(`input[data-draft-session="${CSS.escape(sessionId)}"]`);
+          const text = (input && input.value || '').trim();
+          if (!text) return;
+          await api('/api/send', { method: 'POST', body: JSON.stringify({ session_id: sessionId, text }) });
+          state.drafts[sessionId] = '';
+          if (input) input.value = '';
+          await refresh();
+        } else if (action === 'stop') {
+          await api('/api/inspect', { method: 'POST', body: JSON.stringify({ session_id: sessionId, stop: true }) });
+          await refresh();
+        }
+      } catch (e) {
+        alert(action + ' failed: ' + e.message);
         await refresh();
-      } catch (e) { alert('Approve failed: ' + e.message); await refresh(); }
-    }
-
-    async function inspectSession(sessionId) {
-      try {
-        const res = await api('/api/inspect', { method: 'POST', body: JSON.stringify({ session_id: sessionId, lines: 40 }) });
-        state.openScreens[sessionId] = res.screen || '(empty screen)';
-        const el = document.getElementById('screen-' + sessionId);
-        if (el) { el.textContent = state.openScreens[sessionId]; el.style.display = 'block'; }
-      } catch (e) { alert('Inspect failed: ' + e.message); }
-    }
-
-    async function sendPrompt(sessionId) {
-      const input = document.getElementById('send-' + sessionId);
-      const text = (input && input.value || '').trim();
-      if (!text) return;
-      try {
-        await api('/api/send', { method: 'POST', body: JSON.stringify({ session_id: sessionId, text }) });
-        input.value = '';
-        await refresh();
-      } catch (e) { alert('Send failed: ' + e.message); }
-    }
-
-    async function stopSession(sessionId) {
-      try {
-        await api('/api/inspect', { method: 'POST', body: JSON.stringify({ session_id: sessionId, stop: true }) });
-        await refresh();
-      } catch (e) { alert('Interrupt failed: ' + e.message); }
-    }
-
-    function copyText(txt) {
-      navigator.clipboard && navigator.clipboard.writeText(txt);
-    }
+      }
+    });
 
     function connectSSE() {
       if (!state.token) return;
+      if (state.es) { state.es.close(); state.es = null; }
       const pill = document.getElementById('conn');
       const es = new EventSource('/api/events?token=' + encodeURIComponent(state.token));
+      state.es = es;
       es.onopen = () => { pill.textContent = 'Live SSE'; pill.className = 'pill live'; };
       es.addEventListener('update', () => refresh());
       es.onerror = () => { pill.textContent = 'Reconnecting'; pill.className = 'pill'; };

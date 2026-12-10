@@ -16,8 +16,8 @@ import (
 // NotifyFunc delivers a local OS alert for an attention-worthy worker transition.
 type NotifyFunc func(ctx context.Context, title, subtitle, message string) error
 
-// StartNotifier watches hub signals and sends debounced OS notifications when a
-// session enters needs_approval, needs_input, or failed.
+// StartNotifier watches hub signals and sends debounced, non-blocking OS notifications
+// when a session enters needs_approval, needs_input, or failed.
 func StartNotifier(ctx context.Context, hub *mcpserver.Hub, send NotifyFunc) {
 	if send == nil {
 		send = DefaultNotify
@@ -47,7 +47,10 @@ func StartNotifier(ctx context.Context, hub *mcpserver.Hub, send NotifyFunc) {
 				}
 				lastSent[key] = time.Now()
 				mu.Unlock()
-				_ = send(ctx, "Agent Bridge", subtitle, body)
+				// Dispatch asynchronously so osascript latency never blocks signal consumption.
+				go func(sub, msg string) {
+					_ = send(ctx, "Agent Bridge", sub, msg)
+				}(subtitle, body)
 			}
 		}
 	}()
@@ -76,27 +79,42 @@ func formatNotification(sig mcpserver.Signal) (subtitle, body string, ok bool) {
 	}
 }
 
-// DefaultNotify fires a native macOS notification via osascript; no-op on other OSes.
+const appleScriptNotify = `on run argv
+display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)
+end run`
+
+// DefaultNotify fires a native macOS notification via osascript argv passing (injection-safe);
+// no-op on non-macOS systems.
 func DefaultNotify(ctx context.Context, title, subtitle, message string) error {
 	if runtime.GOOS != "darwin" {
 		return nil
 	}
-	script := fmt.Sprintf(
-		"display notification %q with title %q subtitle %q",
-		sanitizeAppleScript(message),
-		sanitizeAppleScript(title),
-		sanitizeAppleScript(subtitle),
-	)
 	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	return exec.CommandContext(callCtx, "osascript", "-e", script).Run()
+	return exec.CommandContext(
+		callCtx,
+		"osascript",
+		"-e", appleScriptNotify,
+		"--",
+		sanitizeNotificationText(message),
+		sanitizeNotificationText(title),
+		sanitizeNotificationText(subtitle),
+	).Run()
 }
 
-func sanitizeAppleScript(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	if len(s) > 180 {
-		return s[:180] + "..."
+func sanitizeNotificationText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	runes := []rune(strings.TrimSpace(s))
+	if len(runes) > 160 {
+		return string(runes[:160]) + "..."
 	}
-	return s
+	return string(runes)
 }

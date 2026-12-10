@@ -16,7 +16,7 @@ func writeFakeRex(t *testing.T) string {
 	script := `#!/bin/sh
 while [ $# -gt 0 ]; do
   case "$1" in
-    --autostart=*) shift ;;
+    --autostart=*|--server=*) shift ;;
     --server) shift 2 ;;
     *) break ;;
   esac

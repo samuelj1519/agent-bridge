@@ -174,6 +174,7 @@ func (a *Adapter) Subscribe(ctx context.Context, ep manager.Endpoint, onEvent fu
 	defer stopClose()
 
 	reader := bufio.NewReaderSize(conn, 64*1024)
+	_ = conn.SetDeadline(time.Now().Add(a.timeout()))
 	if _, err := sendRPC[helloResult](conn, reader, 1, "hello", map[string]any{"generation": 1, "framed": false}); err != nil {
 		return fmt.Errorf("herdr-core subscribe hello: %w", err)
 	}
@@ -181,6 +182,7 @@ func (a *Adapter) Subscribe(ctx context.Context, ep manager.Endpoint, onEvent fu
 	if err != nil {
 		return fmt.Errorf("herdr-core events.subscribe: %w", err)
 	}
+	_ = conn.SetDeadline(time.Time{})
 	for _, term := range sub.Terminals {
 		onEvent(eventFromTerminal(ep.Address, term))
 	}
@@ -259,6 +261,8 @@ func (a *Adapter) call(ctx context.Context, socketPath, method string, params an
 		return err
 	}
 	defer func() { _ = conn.Close() }()
+	stopClose := context.AfterFunc(callCtx, func() { _ = conn.Close() })
+	defer stopClose()
 	if deadline, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
@@ -288,6 +292,8 @@ func (a *Adapter) callRaw(ctx context.Context, socketPath, method string, params
 		return err
 	}
 	defer func() { _ = conn.Close() }()
+	stopClose := context.AfterFunc(callCtx, func() { _ = conn.Close() })
+	defer stopClose()
 	if deadline, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}

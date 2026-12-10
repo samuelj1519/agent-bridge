@@ -1,0 +1,4 @@
+{
+  "hooksInstalled": false,
+  "quickCmd": ["go", "run", "./tools/check"]
+}

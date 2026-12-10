@@ -23,12 +23,13 @@ Before editing, check the working directory, Git branch, uncommitted changes, an
 - Keep it simple: single SQLite WAL file, zero multi-format migration matrices, zero TLA+ ceremony, zero artificial 100% coverage mocks.
 - Validate on real workflows and real local managers early instead of building synthetic multi-day test harnesses.
 
-## Checks and done criteria
+## DevNorm workflow & quality checks
 
-- Add or update focused tests when behavior changes (`go test -race ./internal/... ./cmd/...`).
-- Before finishing, run `go run ./tools/check` (`gofmt`, `go vet`, `golangci-lint`, `go test -race`) with zero errors.
+- Route non-trivial tasks with `dn route --task "<summary>"` and follow its `class` (`direct` vs `formal`) and listed micro-cards.
+- Add or update focused tests when behavior changes (`go test -race ./internal/... ./cmd/...`). Never weaken existing test assertions (`dn guard tests`).
+- Before finishing, run `go run ./tools/check` (`gofmt`, `go vet`, `golangci-lint`, `go test -race`) with zero errors; run `dn gate commit` before committing and `dn report check` when closing formal reviews.
 - Use `go run ./tools/check fmt` to format and `go run ./tools/check vuln` before releases.
-- Run a fresh-context read-only review only for package-boundary, protocol, or security-sensitive changes.
+- Run a fresh-context read-only review for package-boundary, protocol, or security-sensitive changes.
 
 ## Confirm before acting
 

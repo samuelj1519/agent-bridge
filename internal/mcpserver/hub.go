@@ -17,6 +17,8 @@ import (
 	"github.com/samuelj1519/agent-bridge/internal/worker"
 )
 
+const approvalHashLines = 25
+
 // Signal is a real-time state notification emitted by Hub for watch waiters, SSE, and OS alerts.
 type Signal struct {
 	SessionID string        `json:"session_id"`
@@ -30,9 +32,11 @@ type Hub struct {
 	store    *store.Store
 	adapters map[manager.Kind]manager.Adapter
 
-	mu      sync.Mutex
-	waiters map[int]chan Signal
-	nextID  int
+	mu           sync.Mutex
+	waiters      map[int]chan Signal
+	nextID       int
+	subscribed   map[string]bool
+	sessionLocks map[string]*sync.Mutex
 }
 
 // SubscribeSignals returns a channel that receives live Signals until the returned cancel function is called.
@@ -50,15 +54,45 @@ func NewHub(st *store.Store, adapters ...manager.Adapter) *Hub {
 		}
 	}
 	return &Hub{
-		store:    st,
-		adapters: m,
-		waiters:  make(map[int]chan Signal),
+		store:        st,
+		adapters:     m,
+		waiters:      make(map[int]chan Signal),
+		subscribed:   make(map[string]bool),
+		sessionLocks: make(map[string]*sync.Mutex),
 	}
 }
 
-// StartSubscriptions discovers live managers and subscribes to their event streams
-// until ctx is canceled. Disconnected streams retry with short backoff.
+func (h *Hub) sessionLock(sessionID string) *sync.Mutex {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if l, ok := h.sessionLocks[sessionID]; ok {
+		return l
+	}
+	l := &sync.Mutex{}
+	h.sessionLocks[sessionID] = l
+	return l
+}
+
+// StartSubscriptions discovers live managers, subscribes to their event streams,
+// and periodically discovers newly started managers until ctx is canceled.
 func (h *Hub) StartSubscriptions(ctx context.Context) int {
+	started := h.subscribeDiscovered(ctx)
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				h.subscribeDiscovered(ctx)
+			}
+		}
+	}()
+	return started
+}
+
+func (h *Hub) subscribeDiscovered(ctx context.Context) int {
 	started := 0
 	for _, adapter := range h.adapters {
 		eps, err := adapter.Discover(ctx)
@@ -66,15 +100,58 @@ func (h *Hub) StartSubscriptions(ctx context.Context) int {
 			continue
 		}
 		for _, ep := range eps {
-			started++
-			go h.watchEndpoint(ctx, adapter, ep)
+			if h.ensureSubscription(ctx, adapter, ep) {
+				started++
+			}
 		}
 	}
 	return started
 }
 
-func (h *Hub) watchEndpoint(ctx context.Context, adapter manager.Adapter, ep manager.Endpoint) {
+func (h *Hub) ensureSubscription(ctx context.Context, adapter manager.Adapter, ep manager.Endpoint) bool {
+	if ctx == nil {
+		return false
+	}
+	key := string(ep.Kind) + "|" + ep.Address
+	h.mu.Lock()
+	if h.subscribed[key] {
+		h.mu.Unlock()
+		return false
+	}
+	h.subscribed[key] = true
+	h.mu.Unlock()
+
+	go h.watchEndpoint(ctx, adapter, ep, key)
+	return true
+}
+
+func (h *Hub) watchEndpoint(ctx context.Context, adapter manager.Adapter, ep manager.Endpoint, key string) {
+	defer func() {
+		h.mu.Lock()
+		delete(h.subscribed, key)
+		h.mu.Unlock()
+	}()
+	reconnecting := false
 	for {
+		if reconnecting {
+			// Resync live sessions on reconnect so missed state transitions are recovered.
+			if sessions, err := adapter.ListSessions(ctx, ep); err == nil {
+				for _, ns := range sessions {
+					_, _ = h.store.UpsertSession(ctx, store.Session{
+						ID:              newID("s"),
+						ManagerKind:     string(ns.Manager),
+						ManagerEndpoint: ns.Endpoint,
+						NativeID:        ns.NativeID,
+						WorkerKind:      ns.Worker,
+						Title:           ns.Title,
+						Cwd:             ns.Cwd,
+						State:           string(ns.State),
+						AttachCmd:       ns.AttachCmd,
+						UpdatedAt:       ns.UpdatedAt,
+					})
+				}
+			}
+		}
 		err := adapter.Subscribe(ctx, ep, func(ev manager.Event) {
 			h.handleManagerEvent(ctx, ev)
 		})
@@ -82,6 +159,7 @@ func (h *Hub) watchEndpoint(ctx context.Context, adapter manager.Adapter, ep man
 			return
 		}
 		_ = err
+		reconnecting = true
 		select {
 		case <-ctx.Done():
 			return
@@ -265,9 +343,10 @@ func (h *Hub) Status(ctx context.Context, in StatusInput) (StatusOutput, error) 
 		view := toSessionSummary(s)
 		if needsAttention {
 			if adapter, ok := h.adapters[manager.Kind(s.ManagerKind)]; ok {
-				if snap, err := adapter.ReadScreen(ctx, toManagerSession(s), 25); err == nil {
-					view.ScreenHash = snap.ScreenHash
-					_ = h.store.UpdateSessionState(ctx, s.ID, s.State, snap.ScreenHash)
+				if snap, err := adapter.ReadScreen(ctx, toManagerSession(s), approvalHashLines); err == nil {
+					hash := canonicalScreenHash(snap.Text)
+					view.ScreenHash = hash
+					_ = h.store.UpdateSessionState(ctx, s.ID, s.State, hash)
 					view.Alert = worker.ExtractAlert(st, snap.Text, nil, "")
 				}
 			}
@@ -319,6 +398,7 @@ func (h *Hub) Start(ctx context.Context, in StartInput) (StartOutput, error) {
 	}
 
 	taskID := strings.TrimSpace(in.TaskID)
+	createdTask := false
 	title := strings.TrimSpace(in.Title)
 	if title == "" {
 		title = summarizeTitle(in.Prompt, prof.DisplayName)
@@ -335,6 +415,7 @@ func (h *Hub) Start(ctx context.Context, in StartInput) (StartOutput, error) {
 		if err != nil {
 			return StartOutput{}, err
 		}
+		createdTask = true
 	} else if _, err := h.store.GetTask(ctx, taskID); err != nil {
 		return StartOutput{}, fmt.Errorf("lookup task %s: %w", taskID, err)
 	}
@@ -349,6 +430,9 @@ func (h *Hub) Start(ctx context.Context, in StartInput) (StartOutput, error) {
 		},
 	})
 	if err != nil {
+		if createdTask {
+			_ = h.store.DeleteTask(ctx, taskID)
+		}
 		return StartOutput{}, err
 	}
 
@@ -411,17 +495,29 @@ func (h *Hub) Send(ctx context.Context, in SendInput) (SendOutput, error) {
 	if err != nil {
 		return SendOutput{}, err
 	}
+
+	lock := h.sessionLock(sess.ID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	if fresh, getErr := h.store.GetSession(ctx, sess.ID); getErr == nil {
+		sess = fresh
+	}
 	if manager.State(sess.State) == manager.StateNeedsApproval {
 		return SendOutput{}, fmt.Errorf("session %s is waiting for approval; inspect and use bridge_approve instead of blind text", sess.ID)
 	}
 
+	scopedKey := ""
+	if rawKey := strings.TrimSpace(in.IdempotencyKey); rawKey != "" {
+		scopedKey = sess.ID + ":" + rawKey
+	}
 	payload, _ := json.Marshal(map[string]any{"text": in.Text})
 	ev, dup, err := h.store.AppendEvent(ctx, store.Event{
 		SessionID:      sess.ID,
 		TaskID:         sess.TaskID,
 		Kind:           "user_sent",
 		PayloadJSON:    string(payload),
-		IdempotencyKey: strings.TrimSpace(in.IdempotencyKey),
+		IdempotencyKey: scopedKey,
 	})
 	if err != nil {
 		return SendOutput{}, err
@@ -431,6 +527,9 @@ func (h *Hub) Send(ctx context.Context, in SendInput) (SendOutput, error) {
 	}
 
 	if err := adapter.SendInput(ctx, toManagerSession(sess), in.Text); err != nil {
+		if scopedKey != "" {
+			_ = h.store.DeleteEvent(ctx, ev.Seq)
+		}
 		return SendOutput{}, err
 	}
 	return SendOutput{SessionID: sess.ID, Sent: true, EventSeq: ev.Seq}, nil
@@ -464,19 +563,24 @@ func (h *Hub) Approve(ctx context.Context, in ApproveInput) (ApproveOutput, erro
 		return ApproveOutput{}, err
 	}
 
-	snap, err := adapter.ReadScreen(ctx, toManagerSession(sess), 25)
+	lock := h.sessionLock(sess.ID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	snap, err := adapter.ReadScreen(ctx, toManagerSession(sess), approvalHashLines)
 	if err != nil {
 		return ApproveOutput{}, err
 	}
-	if snap.ScreenHash != strings.TrimSpace(in.ExpectedScreenHash) {
-		_ = h.store.UpdateSessionState(ctx, sess.ID, sess.State, snap.ScreenHash)
+	hash := canonicalScreenHash(snap.Text)
+	if hash != strings.TrimSpace(in.ExpectedScreenHash) {
+		_ = h.store.UpdateSessionState(ctx, sess.ID, sess.State, hash)
 		return ApproveOutput{
 			SessionID:   sess.ID,
 			Applied:     false,
-			ScreenHash:  snap.ScreenHash,
+			ScreenHash:  hash,
 			FreshScreen: snap.Text,
 			AttachCmd:   sess.AttachCmd,
-		}, fmt.Errorf("%w: got %s, want %s", manager.ErrScreenChanged, snap.ScreenHash, in.ExpectedScreenHash)
+		}, fmt.Errorf("%w: got %s, want %s", manager.ErrScreenChanged, hash, in.ExpectedScreenHash)
 	}
 
 	var keys []string
@@ -496,17 +600,17 @@ func (h *Hub) Approve(ctx context.Context, in ApproveInput) (ApproveOutput, erro
 			return ApproveOutput{
 				SessionID:   sess.ID,
 				Applied:     false,
-				ScreenHash:  snap.ScreenHash,
+				ScreenHash:  hash,
 				FreshScreen: snap.Text,
 				AttachCmd:   sess.AttachCmd,
-			}, fmt.Errorf("unsupported decision %q; use approve_once, approve_session, deny, custom_keys, or attach natively", in.Decision)
+			}, fmt.Errorf("cannot safely map decision %q to this screen; use custom_keys or attach natively (%s)", in.Decision, sess.AttachCmd)
 		}
 	}
 
 	if err := adapter.SendKeys(ctx, toManagerSession(sess), keys); err != nil {
 		return ApproveOutput{}, err
 	}
-	payload, _ := json.Marshal(map[string]any{"decision": in.Decision, "keys": keys, "screen_hash": snap.ScreenHash})
+	payload, _ := json.Marshal(map[string]any{"decision": in.Decision, "keys": keys, "screen_hash": hash})
 	_, _, _ = h.store.AppendEvent(ctx, store.Event{
 		SessionID:   sess.ID,
 		TaskID:      sess.TaskID,
@@ -518,7 +622,7 @@ func (h *Hub) Approve(ctx context.Context, in ApproveInput) (ApproveOutput, erro
 		SessionID:  sess.ID,
 		Applied:    true,
 		KeysSent:   keys,
-		ScreenHash: snap.ScreenHash,
+		ScreenHash: hash,
 		AttachCmd:  sess.AttachCmd,
 	}, nil
 }
@@ -568,21 +672,27 @@ func (h *Hub) Inspect(ctx context.Context, in InspectInput) (InspectOutput, erro
 	if lines <= 0 {
 		lines = 40
 	}
-	snap, err := adapter.ReadScreen(ctx, toManagerSession(sess), lines)
+	readLines := lines
+	if readLines < approvalHashLines {
+		readLines = approvalHashLines
+	}
+	snap, err := adapter.ReadScreen(ctx, toManagerSession(sess), readLines)
 	if err != nil {
 		return InspectOutput{}, err
 	}
-	_ = h.store.UpdateSessionState(ctx, sess.ID, sess.State, snap.ScreenHash)
+	hash := canonicalScreenHash(snap.Text)
+	_ = h.store.UpdateSessionState(ctx, sess.ID, sess.State, hash)
 
+	displayScreen := worker.TailLines(snap.Text, lines)
 	view := toSessionSummary(sess)
-	view.ScreenHash = snap.ScreenHash
+	view.ScreenHash = hash
 	alert := worker.ExtractAlert(manager.State(sess.State), snap.Text, nil, "")
 	view.Alert = alert
 
 	return InspectOutput{
 		Session:     view,
-		Screen:      snap.Text,
-		ScreenHash:  snap.ScreenHash,
+		Screen:      displayScreen,
+		ScreenHash:  hash,
 		Alert:       alert,
 		HandoffNote: strings.TrimSpace(in.HandoffNote),
 		Stopped:     stopped,
@@ -620,8 +730,8 @@ type HookEvent struct {
 // IngestHookEvent applies a structured worker hook update and wakes matching watchers.
 func (h *Hub) IngestHookEvent(ctx context.Context, ev HookEvent) (string, error) {
 	st := manager.State(strings.TrimSpace(ev.State))
-	if st == "" {
-		return "", errors.New("state is required")
+	if !isValidState(st) {
+		return "", fmt.Errorf("invalid state %q", ev.State)
 	}
 
 	var (
@@ -671,7 +781,10 @@ func (h *Hub) IngestHookEvent(ctx context.Context, ev HookEvent) (string, error)
 
 // Watch waits in real time for a matching session to enter needs_approval, needs_input, failed, idle, or exited.
 func (h *Hub) Watch(ctx context.Context, in WatchInput) (WatchOutput, error) {
-	// Return immediately if a matching session already needs attention.
+	// Register waiter BEFORE checking stored alerts so transitions during the check cannot be missed.
+	waiterID, ch := h.addWaiter()
+	defer h.removeWaiter(waiterID)
+
 	if existing, ok := h.findImmediateAlert(ctx, in.SessionID, in.TaskID); ok {
 		return existing, nil
 	}
@@ -683,9 +796,6 @@ func (h *Hub) Watch(ctx context.Context, in WatchInput) (WatchOutput, error) {
 	if timeout > 120*time.Second {
 		timeout = 120 * time.Second
 	}
-
-	waiterID, ch := h.addWaiter()
-	defer h.removeWaiter(waiterID)
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -744,12 +854,27 @@ func (h *Hub) buildWatchOutput(ctx context.Context, sig Signal) WatchOutput {
 		return out
 	}
 	out.AttachCmd = sess.AttachCmd
-	if snap, err := adapter.ReadScreen(ctx, toManagerSession(sess), 25); err == nil {
-		out.ScreenHash = snap.ScreenHash
-		_ = h.store.UpdateSessionState(ctx, sess.ID, string(sig.State), snap.ScreenHash)
+	if snap, err := adapter.ReadScreen(ctx, toManagerSession(sess), approvalHashLines); err == nil {
+		hash := canonicalScreenHash(snap.Text)
+		out.ScreenHash = hash
+		_ = h.store.UpdateSessionState(ctx, sess.ID, string(sig.State), hash)
 		out.Alert = worker.ExtractAlert(sig.State, snap.Text, nil, sig.Detail)
 	}
 	return out
+}
+
+func canonicalScreenHash(text string) string {
+	return manager.HashScreen(worker.TailLines(text, approvalHashLines))
+}
+
+func isValidState(st manager.State) bool {
+	switch st {
+	case manager.StateStarting, manager.StateWorking, manager.StateNeedsApproval,
+		manager.StateNeedsInput, manager.StateIdle, manager.StateFailed, manager.StateExited:
+		return true
+	default:
+		return false
+	}
 }
 
 func isWatchWakeState(st manager.State) bool {
@@ -826,7 +951,7 @@ func defaultAttachCmd(kind manager.Kind, nativeID string) string {
 	case manager.KindHerdrCore:
 		return "hc attach " + nativeID
 	case manager.KindHerdr:
-		return "herdr"
+		return "herdr pane focus " + nativeID
 	case manager.KindRex:
 		return "rex attach " + nativeID
 	default:

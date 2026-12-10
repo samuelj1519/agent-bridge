@@ -133,7 +133,7 @@ func runDaemon(ctx context.Context, args []string, stdout io.Writer) error {
 
 	srv := &http.Server{
 		Addr:              *listenAddr,
-		Handler:           mux,
+		Handler:           mcpserver.LocalhostGuard(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -168,6 +168,7 @@ func runDaemon(ctx context.Context, args []string, stdout io.Writer) error {
 func loadOrCreateToken(path string) (string, error) {
 	if data, err := os.ReadFile(path); err == nil {
 		if token := strings.TrimSpace(string(data)); token != "" {
+			_ = os.Chmod(path, 0o600)
 			return token, nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -184,6 +185,9 @@ func loadOrCreateToken(path string) (string, error) {
 	token := hex.EncodeToString(raw[:])
 	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
 		return "", fmt.Errorf("write token file: %w", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return "", fmt.Errorf("chmod token file: %w", err)
 	}
 	return token, nil
 }

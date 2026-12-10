@@ -399,6 +399,22 @@ func (s *Store) AppendEvent(ctx context.Context, ev Event) (Event, bool, error) 
 	return ev, false, nil
 }
 
+// DeleteEvent removes an event by sequence number (used to release a reserved idempotency_key on transient send failure).
+func (s *Store) DeleteEvent(ctx context.Context, seq int64) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE seq = ?`, seq); err != nil {
+		return fmt.Errorf("delete event %d: %w", seq, err)
+	}
+	return nil
+}
+
+// DeleteTask removes a task by ID (used to roll back an empty task when worker spawn fails).
+func (s *Store) DeleteTask(ctx context.Context, id string) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("delete task %s: %w", id, err)
+	}
+	return nil
+}
+
 // ListEventsSince returns events with seq > afterSeq ordered ascending.
 func (s *Store) ListEventsSince(ctx context.Context, afterSeq int64, limit int) ([]Event, error) {
 	if limit <= 0 {

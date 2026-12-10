@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -50,6 +52,21 @@ func NewMCPServer(hub *Hub, version string) *mcp.Server {
 		Description: "Respond to a worker approval prompt (approve_once, approve_session, deny, custom_keys), guarded by expected_screen_hash.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ApproveInput) (*mcp.CallToolResult, ApproveOutput, error) {
 		out, err := hub.Approve(ctx, in)
+		if err != nil && (out.FreshScreen != "" || out.AttachCmd != "") {
+			// Preserve FreshScreen, updated ScreenHash, and AttachCmd in tool error payload.
+			body, _ := json.Marshal(map[string]any{
+				"error":        err.Error(),
+				"applied":      false,
+				"session_id":   out.SessionID,
+				"screen_hash":  out.ScreenHash,
+				"fresh_screen": out.FreshScreen,
+				"attach_cmd":   out.AttachCmd,
+			})
+			return &mcp.CallToolResult{
+				IsError: true,
+				Content: []mcp.Content{&mcp.TextContent{Text: string(body)}},
+			}, out, nil
+		}
 		return nil, out, err
 	})
 
@@ -72,11 +89,11 @@ func NewMCPServer(hub *Hub, version string) *mcp.Server {
 	return srv
 }
 
-// NewHTTPHandler mounts /mcp, /hooks/event, and /healthz onto a fresh ServeMux.
+// NewHTTPHandler mounts /mcp, /hooks/event, and /healthz behind LocalhostGuard.
 func NewHTTPHandler(hub *Hub, version, bearerToken string) http.Handler {
 	mux := http.NewServeMux()
 	Mount(mux, hub, version, bearerToken)
-	return mux
+	return LocalhostGuard(mux)
 }
 
 // Mount registers /mcp (Streamable HTTP with localhost DNS-rebinding protection and Bearer auth),
@@ -87,6 +104,7 @@ func Mount(mux *http.ServeMux, hub *Hub, version, bearerToken string) {
 		return mcpServer
 	}, &mcp.StreamableHTTPOptions{
 		StreamKeepAlive: 15 * time.Second,
+		SessionTimeout:  30 * time.Minute,
 	})
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -114,11 +132,44 @@ func Mount(mux *http.ServeMux, hub *Hub, version, bearerToken string) {
 	mux.Handle("/mcp", requireBearer(bearerToken, streamable))
 }
 
+// LocalhostGuard protects all daemon routes against DNS rebinding (Host header allowlist)
+// and cross-origin browser requests (CSRF / non-loopback Origin rejection).
+func LocalhostGuard(next http.Handler) http.Handler {
+	csrf := http.NewCrossOriginProtection()
+	protected := csrf.Handler(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHost(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || !isLoopbackHost(u.Host) {
+				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
+		}
+		protected.ServeHTTP(w, r)
+	})
+}
+
+func isLoopbackHost(hostport string) bool {
+	host := strings.TrimSpace(hostport)
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
 func requireBearer(token string, next http.Handler) http.Handler {
 	expected := []byte("Bearer " + token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if token == "" {
-			next.ServeHTTP(w, r)
+			http.Error(w, "server token not configured", http.StatusUnauthorized)
 			return
 		}
 		got := []byte(strings.TrimSpace(r.Header.Get("Authorization")))

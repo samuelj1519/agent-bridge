@@ -1,0 +1,22 @@
+#!/bin/sh
+# devnorm-managed-hook
+set -e
+if command -v dn >/dev/null 2>&1; then
+  DN_BIN="$(command -v dn)"
+elif [ -x '/Users/shushu/.agents/skills/devnorm/bin/dn' ]; then
+  DN_BIN='/Users/shushu/.agents/skills/devnorm/bin/dn'
+else
+  echo "devnorm: dn binary not found on PATH or at /Users/shushu/.agents/skills/devnorm/bin/dn" >&2
+  exit 1
+fi
+if command -v bun >/dev/null 2>&1; then
+  BUN_BIN="$(command -v bun)"
+elif [ -x '/Users/shushu/.bun/bin/bun' ]; then
+  BUN_BIN='/Users/shushu/.bun/bin/bun'
+elif [ -x "$HOME/.bun/bin/bun" ]; then
+  BUN_BIN="$HOME/.bun/bin/bun"
+else
+  echo "devnorm: bun runtime not found on PATH" >&2
+  exit 1
+fi
+exec "$BUN_BIN" --no-install "$DN_BIN" gate push

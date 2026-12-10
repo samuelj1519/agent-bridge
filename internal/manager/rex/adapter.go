@@ -91,10 +91,10 @@ func (a *Adapter) SpawnSession(ctx context.Context, ep manager.Endpoint, req man
 	}
 	args := []string{"run", "--json"}
 	if req.Cwd != "" {
-		args = append(args, "--cwd", req.Cwd)
+		args = append(args, "--cwd="+req.Cwd)
 	}
 	if req.Title != "" {
-		args = append(args, "--name", req.Title)
+		args = append(args, "--name="+req.Title)
 	}
 	args = append(args, "--")
 	args = append(args, req.Command...)
@@ -104,8 +104,11 @@ func (a *Adapter) SpawnSession(ctx context.Context, ep manager.Endpoint, req man
 		return manager.Session{}, err
 	}
 	var created rexSession
-	if err := json.Unmarshal(raw, &created); err != nil || created.ID == "" {
+	if err := json.Unmarshal(raw, &created); err != nil {
 		return manager.Session{}, fmt.Errorf("parse rex run output: %w", err)
+	}
+	if created.ID == "" {
+		return manager.Session{}, errors.New("rex run output missing session id")
 	}
 	sess := toSession(ep.Address, created)
 	if sess.Worker == "generic" {
@@ -126,7 +129,7 @@ func (a *Adapter) SendInput(ctx context.Context, sess manager.Session, text stri
 	if err != nil {
 		return err
 	}
-	_, err = a.runCmd(ctx, bin, sess.Endpoint, "send", sess.NativeID, text)
+	_, err = a.runCmd(ctx, bin, sess.Endpoint, "send", "--", sess.NativeID, text)
 	return err
 }
 
@@ -136,7 +139,7 @@ func (a *Adapter) SendKeys(ctx context.Context, sess manager.Session, keys []str
 	if err != nil {
 		return err
 	}
-	args := append([]string{"send-key", sess.NativeID}, keys...)
+	args := append([]string{"send-key", "--", sess.NativeID}, keys...)
 	_, err = a.runCmd(ctx, bin, sess.Endpoint, args...)
 	return err
 }
@@ -148,10 +151,10 @@ func (a *Adapter) Interrupt(ctx context.Context, sess manager.Session, force boo
 		return err
 	}
 	if force {
-		_, err = a.runCmd(ctx, bin, sess.Endpoint, "kill", sess.NativeID)
+		_, err = a.runCmd(ctx, bin, sess.Endpoint, "kill", "--", sess.NativeID)
 		return err
 	}
-	_, err = a.runCmd(ctx, bin, sess.Endpoint, "send-key", sess.NativeID, "ctrl+c")
+	_, err = a.runCmd(ctx, bin, sess.Endpoint, "send-key", "--", sess.NativeID, "ctrl+c")
 	return err
 }
 
@@ -164,7 +167,7 @@ func (a *Adapter) ReadScreen(ctx context.Context, sess manager.Session, lines in
 	if err != nil {
 		return manager.ScreenSnapshot{}, err
 	}
-	raw, err := a.runCmd(ctx, bin, sess.Endpoint, "capture", sess.NativeID, "--lines", strconv.Itoa(lines))
+	raw, err := a.runCmd(ctx, bin, sess.Endpoint, "capture", "--lines="+strconv.Itoa(lines), "--", sess.NativeID)
 	if err != nil {
 		return manager.ScreenSnapshot{}, err
 	}
@@ -241,8 +244,8 @@ func (a *Adapter) timeout() time.Duration {
 
 func baseArgs(server string) []string {
 	args := []string{"--autostart=false"}
-	if strings.TrimSpace(server) != "" {
-		args = append(args, "--server", strings.TrimSpace(server))
+	if s := strings.TrimSpace(server); s != "" {
+		args = append(args, "--server="+s)
 	}
 	return args
 }

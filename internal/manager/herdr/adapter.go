@@ -196,6 +196,7 @@ func (a *Adapter) Subscribe(ctx context.Context, ep manager.Endpoint, onEvent fu
 	defer stopClose()
 
 	reader := bufio.NewReaderSize(conn, 64*1024)
+	_ = conn.SetDeadline(time.Now().Add(a.timeout()))
 	req := wireRequest{
 		ID:     "sub-1",
 		Method: "events.subscribe",
@@ -215,6 +216,7 @@ func (a *Adapter) Subscribe(ctx context.Context, ep manager.Endpoint, onEvent fu
 	if err != nil {
 		return fmt.Errorf("herdr subscribe ack: %w", err)
 	}
+	_ = conn.SetDeadline(time.Time{})
 	var ack wireResponse
 	if err := json.Unmarshal(ackLine, &ack); err != nil {
 		return fmt.Errorf("herdr decode subscribe ack: %w", err)
@@ -282,6 +284,8 @@ func (a *Adapter) call(ctx context.Context, socketPath, method string, params an
 		return err
 	}
 	defer func() { _ = conn.Close() }()
+	stopClose := context.AfterFunc(callCtx, func() { _ = conn.Close() })
+	defer stopClose()
 	if deadline, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
@@ -407,6 +411,8 @@ func mapAgentStatus(status string) manager.State {
 		return manager.StateWorking
 	case "blocked":
 		return manager.StateNeedsApproval
+	case "error", "failed":
+		return manager.StateFailed
 	case "idle", "done":
 		return manager.StateIdle
 	default:

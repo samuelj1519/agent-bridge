@@ -48,19 +48,37 @@ func TestResolveApprovalKeys(t *testing.T) {
 	if keys, ok := ResolveApprovalKeys(codex, "deny", trustScreen); !ok || !slices.Equal(keys, []string{"esc"}) {
 		t.Fatalf("trust deny = %v, %v; want [esc], true", keys, ok)
 	}
-	// Ambiguous approve_session must refuse to guess option 2 ("Back").
 	if keys, ok := ResolveApprovalKeys(codex, "approve_session", trustScreen); ok {
 		t.Fatalf("trust approve_session should be rejected, got %v", keys)
+	}
+
+	// Regression: "now" / "node" in an allow option must NEVER be matched as "no" on deny!
+	nodeScreen := "  Run node script?\n› 1. Yes, allow node command now\n  2. Deny\n  description: runs tests"
+	if keys, ok := ResolveApprovalKeys(codex, "deny", nodeScreen); !ok || !slices.Equal(keys, []string{"2", "enter"}) {
+		t.Fatalf("node deny = %v, %v; want [2 enter], true (must not match 'node'/'now' or 'description')", keys, ok)
 	}
 
 	hooksScreen := "  Hooks need review\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting\n  enter confirm · esc skip"
 	if keys, ok := ResolveApprovalKeys(codex, "approve_session", hooksScreen); !ok || !slices.Equal(keys, []string{"2", "enter"}) {
 		t.Fatalf("hooks approve_session = %v, %v; want [2 enter], true", keys, ok)
 	}
+	// Option 1 is "Review hooks" (not an allow_once option) — must fail closed.
+	if keys, ok := ResolveApprovalKeys(codex, "approve_once", hooksScreen); ok {
+		t.Fatalf("hooks approve_once should fail closed, got %v", keys)
+	}
 
 	ynScreen := "Allow command `go test`? [y/n]"
 	if keys, ok := ResolveApprovalKeys(codex, "approve_once", ynScreen); !ok || !slices.Equal(keys, []string{"y", "enter"}) {
 		t.Fatalf("yn approve_once = %v, %v; want [y enter], true", keys, ok)
+	}
+	grokScreen := "Do you trust the contents of this directory?\nYes, proceed    y\nNo, quit    n"
+	if keys, ok := ResolveApprovalKeys(codex, "approve_once", grokScreen); !ok || !slices.Equal(keys, []string{"y", "enter"}) {
+		t.Fatalf("grok approve_once = %v, %v; want [y enter], true", keys, ok)
+	}
+
+	// Unrecognized free-form screen must fail closed rather than sending blind y/n.
+	if keys, ok := ResolveApprovalKeys(codex, "approve_once", "Press F12 to confirm deployment"); ok {
+		t.Fatalf("unrecognized screen should fail closed, got %v", keys)
 	}
 }
 
