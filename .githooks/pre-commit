@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+unformatted=$(find . \( -path './.*' -o -path './artifacts' -o -path './vendor' \) -prune -o -name '*.go' -exec gofmt -l {} +)
+if [ -n "$unformatted" ]; then
+  echo "Unformatted Go files (run 'go run ./tools/check fmt'):" >&2
+  echo "$unformatted" >&2
+  exit 1
+fi
+
+GOWORK=off go vet ./...

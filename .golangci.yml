@@ -1,0 +1,31 @@
+version: "2"
+run:
+  timeout: 5m
+linters:
+  default: none
+  enable:
+    - govet
+    - staticcheck
+    - unused
+    - errcheck
+    - ineffassign
+    - errorlint
+    - misspell
+    - nolintlint
+    - contextcheck
+    - containedctx
+    - forcetypeassert
+    - recvcheck
+    - thelper
+  settings:
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - forcetypeassert
+formatters:
+  enable:
+    - gofmt
