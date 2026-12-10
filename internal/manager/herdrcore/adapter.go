@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -21,6 +24,8 @@ const (
 	defaultCallTimeout = 10 * time.Second
 	maxLineBytes       = 4 * 1024 * 1024
 )
+
+var terminalIDShape = regexp.MustCompile(`^t[0-9]+[a-z0-9]*$`)
 
 // Adapter talks to one or more local herdr-core Unix sockets.
 type Adapter struct {
@@ -74,6 +79,12 @@ func (a *Adapter) ListSessions(ctx context.Context, ep manager.Endpoint) ([]mana
 
 // SpawnSession runs a worker command in a new persistent herdr-core terminal.
 func (a *Adapter) SpawnSession(ctx context.Context, ep manager.Endpoint, req manager.SpawnRequest) (manager.Session, error) {
+	labels := make(map[string]string, len(req.Labels)+1)
+	maps.Copy(labels, req.Labels)
+	if title := strings.TrimSpace(req.Title); title != "" {
+		labels["bridge.title"] = title
+	}
+
 	params := map[string]any{
 		"argv":           req.Command,
 		"outlive_parent": true,
@@ -81,14 +92,14 @@ func (a *Adapter) SpawnSession(ctx context.Context, ep manager.Endpoint, req man
 	if req.Cwd != "" {
 		params["cwd"] = req.Cwd
 	}
-	if req.Title != "" {
-		params["name"] = req.Title
+	if name := safeTerminalName(req.Title); name != "" {
+		params["name"] = name
 	}
 	if len(req.Env) > 0 {
 		params["env"] = req.Env
 	}
-	if len(req.Labels) > 0 {
-		params["labels"] = req.Labels
+	if len(labels) > 0 {
+		params["labels"] = labels
 	}
 	var term hcTerminal
 	if err := a.call(ctx, ep.Address, "terminal.run", params, &term); err != nil {
@@ -107,7 +118,7 @@ func (a *Adapter) SendInput(ctx context.Context, sess manager.Session, text stri
 	return a.call(ctx, sess.Endpoint, "terminal.send", params, &res)
 }
 
-// SendKeys injects key sequences (e.g. ["y", "enter"] or ["ctrl+c"]) into the target terminal.
+// SendKeys injects key sequences (e.g. ["enter"] or ["ctrl+c"]) into the target terminal.
 func (a *Adapter) SendKeys(ctx context.Context, sess manager.Session, keys []string) error {
 	params := map[string]any{
 		"terminal": sess.NativeID,
@@ -157,7 +168,6 @@ func (a *Adapter) Subscribe(ctx context.Context, ep manager.Endpoint, onEvent fu
 	}
 	defer func() { _ = conn.Close() }()
 
-	// Close the socket when ctx is canceled so ReadString unblocks cleanly.
 	stopClose := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
 	})
@@ -172,16 +182,7 @@ func (a *Adapter) Subscribe(ctx context.Context, ep manager.Endpoint, onEvent fu
 		return fmt.Errorf("herdr-core events.subscribe: %w", err)
 	}
 	for _, term := range sub.Terminals {
-		sess := toSession(ep.Address, term)
-		onEvent(manager.Event{
-			Manager:   manager.KindHerdrCore,
-			Endpoint:  ep.Address,
-			NativeID:  sess.NativeID,
-			Kind:      manager.EventStateChanged,
-			State:     sess.State,
-			Detail:    statusHint(term.Status),
-			Timestamp: time.Now().UTC(),
-		})
+		onEvent(eventFromTerminal(ep.Address, term))
 	}
 
 	for {
@@ -206,7 +207,7 @@ func (a *Adapter) Subscribe(ctx context.Context, ep manager.Endpoint, onEvent fu
 		if notif.Method == "" || len(notif.Params) == 0 {
 			continue
 		}
-		for _, ev := range decodeNotification(ep.Address, notif.Params) {
+		for _, ev := range a.decodeNotification(ep.Address, notif.Params) {
 			onEvent(ev)
 		}
 	}
@@ -339,11 +340,7 @@ func sendRPC[T any](conn net.Conn, reader *bufio.Reader, id int, method string, 
 		if err := json.Unmarshal(line, &resp); err != nil {
 			return zero, fmt.Errorf("decode json-rpc response: %w", err)
 		}
-		// Skip unrelated notifications that may arrive before our response.
-		if resp.ID == nil {
-			continue
-		}
-		if *resp.ID != id {
+		if resp.ID == nil || *resp.ID != id {
 			continue
 		}
 		if resp.Error != nil {
@@ -374,8 +371,45 @@ func readLine(reader *bufio.Reader) ([]byte, error) {
 	}
 }
 
+// safeTerminalName converts a human title into a valid herdr-core terminal name
+// (1-32 of a-z, 0-9, -, _, ., starting with a-z/0-9, and not shaped like an id `t7`).
+// Returns empty string when no valid ASCII slug can be formed, letting herdr-core omit `name`.
+func safeTerminalName(title string) string {
+	var b strings.Builder
+	prevSep := false
+	for _, r := range strings.ToLower(strings.TrimSpace(title)) {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+		switch {
+		case isAlnum:
+			b.WriteRune(r)
+			prevSep = false
+		case r == '_' || r == '.':
+			if b.Len() > 0 && !prevSep {
+				b.WriteRune(r)
+				prevSep = true
+			}
+		case r == '-' || r == ' ' || r == '\t' || r == '/':
+			if b.Len() > 0 && !prevSep {
+				b.WriteByte('-')
+				prevSep = true
+			}
+		}
+		if b.Len() >= 32 {
+			break
+		}
+	}
+	slug := strings.TrimRight(b.String(), "-_.")
+	if slug == "" || terminalIDShape.MatchString(slug) {
+		return ""
+	}
+	return slug
+}
+
 func toSession(endpoint string, t hcTerminal) manager.Session {
 	title := strings.TrimSpace(t.Title)
+	if title == "" {
+		title = strings.TrimSpace(t.Labels["bridge.title"])
+	}
 	if title == "" && t.Name != nil {
 		title = strings.TrimSpace(*t.Name)
 	}
@@ -383,9 +417,10 @@ func toSession(endpoint string, t hcTerminal) manager.Session {
 		title = t.Address
 	}
 
+	eff, _ := effectiveStatus(t)
 	workerKind := worker.DetectFromCommand(t.Argv)
-	if workerKind == "generic" && t.Status != nil && t.Status.App != "" {
-		workerKind = worker.DetectFromCommand([]string{t.Status.App})
+	if workerKind == "generic" && eff != nil && eff.App != "" {
+		workerKind = worker.DetectFromCommand([]string{eff.App})
 	}
 
 	updated := time.Now().UTC()
@@ -409,6 +444,74 @@ func toSession(endpoint string, t hcTerminal) manager.Session {
 	}
 }
 
+func eventFromTerminal(endpoint string, t hcTerminal) manager.Event {
+	sess := toSession(endpoint, t)
+	evKind := manager.EventStateChanged
+	if sess.State == manager.StateExited || sess.State == manager.StateFailed {
+		evKind = manager.EventSessionExited
+	}
+	eff, recKey := effectiveStatus(t)
+	detail := statusHint(eff)
+	if detail == "" && recKey != "" {
+		detail = recKey
+	}
+	return manager.Event{
+		Manager:   manager.KindHerdrCore,
+		Endpoint:  endpoint,
+		NativeID:  sess.NativeID,
+		Kind:      evKind,
+		State:     sess.State,
+		Detail:    detail,
+		Timestamp: time.Now().UTC(),
+	}
+}
+
+// effectiveStatus rolls up root `status` and sub-record `records` (e.g. Codex's
+// `records["startup/trust"]` / `records["startup/hooks"]`) using strict priority:
+// blocked > error > working > done/idle.
+func effectiveStatus(t hcTerminal) (*hcStatus, string) {
+	best := t.Status
+	bestKey := ""
+	bestRank := statusRank(best)
+
+	if len(t.Records) > 0 {
+		keys := make([]string, 0, len(t.Records))
+		for k := range t.Records {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			rec := t.Records[k]
+			r := statusRank(&rec)
+			if r > bestRank {
+				copyRec := rec
+				best = &copyRec
+				bestKey = k
+				bestRank = r
+			}
+		}
+	}
+	return best, bestKey
+}
+
+func statusRank(st *hcStatus) int {
+	if st == nil {
+		return 0
+	}
+	switch strings.ToLower(st.State) {
+	case "blocked":
+		return 4
+	case "error":
+		return 3
+	case "working":
+		return 2
+	case "done", "idle":
+		return 1
+	default:
+		return 0
+	}
+}
+
 func mapTerminalState(t hcTerminal) manager.State {
 	if t.State == "finished" {
 		if t.ExitCode != nil && *t.ExitCode != 0 {
@@ -419,14 +522,15 @@ func mapTerminalState(t hcTerminal) manager.State {
 		}
 		return manager.StateExited
 	}
-	if t.Status == nil {
+	eff, _ := effectiveStatus(t)
+	if eff == nil {
 		return manager.StateIdle
 	}
-	switch strings.ToLower(t.Status.State) {
+	switch strings.ToLower(eff.State) {
 	case "working":
 		return manager.StateWorking
 	case "blocked":
-		if t.Status.Kind != nil && strings.EqualFold(*t.Status.Kind, "question") {
+		if eff.Kind != nil && strings.EqualFold(*eff.Kind, "question") {
 			return manager.StateNeedsInput
 		}
 		return manager.StateNeedsApproval
@@ -447,67 +551,110 @@ func statusHint(st *hcStatus) string {
 	return strings.TrimSpace(st.Title)
 }
 
-func decodeNotification(endpoint string, params json.RawMessage) []manager.Event {
+func (a *Adapter) decodeNotification(endpoint string, params json.RawMessage) []manager.Event {
+	// Native herdr-core 0.1.20 event envelope:
+	// {"type":"created|finished|removed|status|missed|...", "seq":N, "terminal":"t3", "data":{...}}
 	var envelope struct {
-		Type      string       `json:"type"`
-		Kind      string       `json:"kind"`
-		Terminal  *hcTerminal  `json:"terminal"`
-		Terminals []hcTerminal `json:"terminals"`
-		Address   string       `json:"address"`
-		Status    *hcStatus    `json:"status"`
+		Type     string          `json:"type"`
+		Seq      uint64          `json:"seq"`
+		Terminal string          `json:"terminal"`
+		Data     json.RawMessage `json:"data"`
 	}
-	if err := json.Unmarshal(params, &envelope); err != nil {
+	if err := json.Unmarshal(params, &envelope); err != nil || envelope.Type == "" {
 		return nil
 	}
 	now := time.Now().UTC()
-	if len(envelope.Terminals) > 0 {
-		out := make([]manager.Event, 0, len(envelope.Terminals))
-		for _, t := range envelope.Terminals {
-			sess := toSession(endpoint, t)
-			out = append(out, manager.Event{
-				Manager:   manager.KindHerdrCore,
-				Endpoint:  endpoint,
-				NativeID:  sess.NativeID,
-				Kind:      manager.EventStateChanged,
-				State:     sess.State,
-				Detail:    statusHint(t.Status),
-				Timestamp: now,
-			})
+
+	switch envelope.Type {
+	case "missed":
+		var missed struct {
+			Terminals []hcTerminal `json:"terminals"`
+		}
+		if err := json.Unmarshal(envelope.Data, &missed); err != nil {
+			return nil
+		}
+		out := make([]manager.Event, 0, len(missed.Terminals))
+		for _, t := range missed.Terminals {
+			out = append(out, eventFromTerminal(endpoint, t))
 		}
 		return out
-	}
-	if envelope.Terminal != nil {
-		sess := toSession(endpoint, *envelope.Terminal)
-		evKind := manager.EventStateChanged
-		if sess.State == manager.StateExited || sess.State == manager.StateFailed {
-			evKind = manager.EventSessionExited
+
+	case "created":
+		var t hcTerminal
+		if err := json.Unmarshal(envelope.Data, &t); err != nil {
+			return nil
+		}
+		if t.Address == "" {
+			t.Address = envelope.Terminal
+		}
+		return []manager.Event{eventFromTerminal(endpoint, t)}
+
+	case "finished":
+		var fin struct {
+			ExitCode *int    `json:"exit_code"`
+			Reason   *string `json:"reason"`
+		}
+		_ = json.Unmarshal(envelope.Data, &fin)
+		t := hcTerminal{
+			Address:  envelope.Terminal,
+			State:    "finished",
+			ExitCode: fin.ExitCode,
+			Reason:   fin.Reason,
+		}
+		detail := ""
+		if fin.Reason != nil {
+			detail = *fin.Reason
 		}
 		return []manager.Event{{
 			Manager:   manager.KindHerdrCore,
 			Endpoint:  endpoint,
-			NativeID:  sess.NativeID,
-			Kind:      evKind,
-			State:     sess.State,
-			Detail:    statusHint(envelope.Terminal.Status),
-			Timestamp: now,
-		}}
-	}
-	if envelope.Address != "" {
-		t := hcTerminal{Address: envelope.Address, State: "live", Status: envelope.Status}
-		if envelope.Type == "exited" || envelope.Kind == "exited" {
-			t.State = "finished"
-		}
-		return []manager.Event{{
-			Manager:   manager.KindHerdrCore,
-			Endpoint:  endpoint,
-			NativeID:  envelope.Address,
-			Kind:      manager.EventStateChanged,
+			NativeID:  envelope.Terminal,
+			Kind:      manager.EventSessionExited,
 			State:     mapTerminalState(t),
-			Detail:    statusHint(envelope.Status),
+			Detail:    detail,
 			Timestamp: now,
 		}}
+
+	case "removed":
+		if envelope.Terminal == "" {
+			return nil
+		}
+		return []manager.Event{{
+			Manager:   manager.KindHerdrCore,
+			Endpoint:  endpoint,
+			NativeID:  envelope.Terminal,
+			Kind:      manager.EventSessionExited,
+			State:     manager.StateExited,
+			Detail:    "removed",
+			Timestamp: now,
+		}}
+
+	case "status":
+		if envelope.Terminal == "" {
+			return nil
+		}
+		var delta struct {
+			Status  *hcStatus           `json:"status"`
+			Records map[string]hcStatus `json:"records"`
+		}
+		if err := json.Unmarshal(envelope.Data, &delta); err != nil {
+			return nil
+		}
+		t := hcTerminal{
+			Address: envelope.Terminal,
+			State:   "live",
+			Status:  delta.Status,
+			Records: delta.Records,
+		}
+		return []manager.Event{eventFromTerminal(endpoint, t)}
+
+	case "foreground", "title", "labels", "size", "keep", "name":
+		// Metadata-only events; do not emit spurious state transitions.
+		return nil
+
+	default:
+		return nil
 	}
-	return nil
 }
 
 type rpcRequest struct {
@@ -565,15 +712,17 @@ type hcStatus struct {
 }
 
 type hcTerminal struct {
-	Address   string    `json:"address"`
-	Argv      []string  `json:"argv"`
-	Cwd       string    `json:"cwd"`
-	State     string    `json:"state"`
-	Title     string    `json:"title"`
-	Name      *string   `json:"name"`
-	ExitCode  *int      `json:"exit_code"`
-	Reason    *string   `json:"reason"`
-	Status    *hcStatus `json:"status"`
-	StatusMs  *uint64   `json:"status_ms"`
-	CreatedMs uint64    `json:"created_ms"`
+	Address   string              `json:"address"`
+	Argv      []string            `json:"argv"`
+	Cwd       string              `json:"cwd"`
+	State     string              `json:"state"`
+	Title     string              `json:"title"`
+	Name      *string             `json:"name"`
+	Labels    map[string]string   `json:"labels"`
+	ExitCode  *int                `json:"exit_code"`
+	Reason    *string             `json:"reason"`
+	Status    *hcStatus           `json:"status"`
+	Records   map[string]hcStatus `json:"records"`
+	StatusMs  *uint64             `json:"status_ms"`
+	CreatedMs uint64              `json:"created_ms"`
 }

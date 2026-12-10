@@ -484,7 +484,7 @@ func (h *Hub) Approve(ctx context.Context, in ApproveInput) (ApproveOutput, erro
 			prof = worker.Profile{Name: "generic"}
 		}
 		var ok bool
-		keys, ok = prof.ApprovalKeys(in.Decision)
+		keys, ok = worker.ResolveApprovalKeys(prof, in.Decision, snap.Text)
 		if !ok {
 			return ApproveOutput{
 				SessionID:   sess.ID,
@@ -599,6 +599,67 @@ type WatchOutput struct {
 	ScreenHash string            `json:"screen_hash,omitempty"`
 	AttachCmd  string            `json:"attach_cmd,omitempty"`
 	Alert      *worker.AlertCard `json:"alert,omitempty"`
+}
+
+// HookEvent is an optional lightweight structured callback posted by worker hooks
+// (e.g. Codex/Grok/Agy lifecycle hooks) to POST /hooks/event.
+type HookEvent struct {
+	SessionID string `json:"session_id,omitempty"`
+	NativeID  string `json:"native_id,omitempty"`
+	State     string `json:"state"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+// IngestHookEvent applies a structured worker hook update and wakes matching watchers.
+func (h *Hub) IngestHookEvent(ctx context.Context, ev HookEvent) (string, error) {
+	st := manager.State(strings.TrimSpace(ev.State))
+	if st == "" {
+		return "", errors.New("state is required")
+	}
+
+	var (
+		sess store.Session
+		err  error
+	)
+	if id := strings.TrimSpace(ev.SessionID); id != "" {
+		sess, err = h.store.GetSession(ctx, id)
+	} else if nativeID := strings.TrimSpace(ev.NativeID); nativeID != "" {
+		sessions, listErr := h.store.ListSessions(ctx, "")
+		if listErr != nil {
+			return "", listErr
+		}
+		err = store.ErrNotFound
+		for _, candidate := range sessions {
+			if candidate.NativeID == nativeID {
+				sess = candidate
+				err = nil
+				break
+			}
+		}
+	} else {
+		return "", errors.New("session_id or native_id is required")
+	}
+	if err != nil {
+		return "", err
+	}
+
+	if err := h.store.UpdateSessionState(ctx, sess.ID, string(st), ""); err != nil {
+		return "", err
+	}
+	payload, _ := json.Marshal(map[string]any{"source": "hook", "state": st, "detail": ev.Detail})
+	_, _, _ = h.store.AppendEvent(ctx, store.Event{
+		SessionID:   sess.ID,
+		TaskID:      sess.TaskID,
+		Kind:        "hook_" + string(st),
+		PayloadJSON: string(payload),
+	})
+	h.broadcast(watchSignal{
+		SessionID: sess.ID,
+		TaskID:    sess.TaskID,
+		State:     st,
+		Detail:    strings.TrimSpace(ev.Detail),
+	})
+	return sess.ID, nil
 }
 
 // Watch waits in real time for a matching session to enter needs_approval, needs_input, failed, idle, or exited.

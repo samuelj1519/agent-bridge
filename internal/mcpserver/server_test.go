@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -253,6 +254,26 @@ func TestHTTPHandlerAuthAndMCPListTools(t *testing.T) {
 	}
 	if len(tools.Tools) != 6 {
 		t.Fatalf("ListTools count = %d; want 6", len(tools.Tools))
+	}
+
+	// Verify /hooks/event requires auth and ingests structured hook updates.
+	if _, err := hub.Start(ctx, StartInput{Worker: "codex", Cwd: "/tmp/repo", Prompt: "check"}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	hookReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/hooks/event",
+		strings.NewReader(`{"native_id":"t1","state":"needs_approval","detail":"hook approval"}`))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	hookReq.Header.Set("Authorization", "Bearer secret-token")
+	hookReq.Header.Set("Content-Type", "application/json")
+	hookResp, err := http.DefaultClient.Do(hookReq)
+	if err != nil {
+		t.Fatalf("POST /hooks/event: %v", err)
+	}
+	_ = hookResp.Body.Close()
+	if hookResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /hooks/event status = %d; want 200", hookResp.StatusCode)
 	}
 }
 

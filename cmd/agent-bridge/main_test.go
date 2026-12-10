@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/samuelj1519/agent-bridge/internal/mcpserver"
+	"github.com/samuelj1519/agent-bridge/internal/store"
 )
 
 type failingWriter struct {
@@ -46,22 +51,40 @@ func TestRunHelpAndVersion(t *testing.T) {
 	}
 }
 
-func TestRunSubcommands(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		args    []string
-		wantErr error
-	}{
-		{"status stub", []string{"status"}, ErrNotImplemented},
-		{"unknown command", []string{"bogus"}, ErrUnknownCommand},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var stdout bytes.Buffer
-			err := run(context.Background(), tc.args, &stdout)
-			if !errors.Is(err, tc.wantErr) {
-				t.Fatalf("run(%v) error = %v; want %v", tc.args, err, tc.wantErr)
-			}
-		})
+func TestRunUnknownCommand(t *testing.T) {
+	var stdout bytes.Buffer
+	if err := run(context.Background(), []string{"bogus"}, &stdout); !errors.Is(err, ErrUnknownCommand) {
+		t.Fatalf("run(bogus) error = %v; want ErrUnknownCommand", err)
+	}
+}
+
+func TestRunThinCLIStatusAgainstDaemon(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	tmp := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(tmp, "bridge.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	tokenPath := filepath.Join(tmp, "token")
+	if err := os.WriteFile(tokenPath, []byte("cli-test-token\n"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+
+	hub := mcpserver.NewHub(st)
+	ts := httptest.NewServer(mcpserver.NewHTTPHandler(hub, "test", "cli-test-token"))
+	t.Cleanup(ts.Close)
+
+	t.Setenv("AGENT_BRIDGE_TOKEN", "")
+	var stdout bytes.Buffer
+	if err := run(ctx, []string{"status", "--url", ts.URL + "/mcp", "--token-file", tokenPath}, &stdout); err != nil {
+		t.Fatalf("run(status) error = %v", err)
+	}
+	if !strings.Contains(stdout.String(), `"tasks"`) || !strings.Contains(stdout.String(), `"sessions"`) {
+		t.Fatalf("unexpected status output:\n%s", stdout.String())
 	}
 }
 

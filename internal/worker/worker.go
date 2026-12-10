@@ -40,16 +40,104 @@ func (p Profile) LaunchCommand(prompt string) []string {
 	return argv
 }
 
-// ApprovalKeys maps a high-level decision to conservative default terminal keys.
-// Returns ok=false if the decision is unrecognized so callers never inject blind keystrokes.
+// ApprovalKeys maps a high-level decision to conservative default terminal keys
+// without inspecting screen text. Prefer ResolveApprovalKeys when screen text is available.
 func (p Profile) ApprovalKeys(decision string) ([]string, bool) {
-	switch strings.ToLower(strings.TrimSpace(decision)) {
+	return ResolveApprovalKeys(p, decision, "")
+}
+
+var numberedOptionPattern = regexp.MustCompile(`^\s*(?:[›>]\s*)?([1-9])\.\s+(.+)$`)
+
+// menuOption represents a parsed numbered TUI choice from a cleaned screen.
+type menuOption struct {
+	num         string
+	label       string
+	highlighted bool
+}
+
+func parseMenuOptions(screen string) []menuOption {
+	var opts []menuOption
+	for _, line := range strings.Split(screen, "\n") {
+		m := numberedOptionPattern.FindStringSubmatch(line)
+		if len(m) != 3 {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		opts = append(opts, menuOption{
+			num:         m[1],
+			label:       strings.TrimSpace(m[2]),
+			highlighted: strings.HasPrefix(trimmed, "›") || strings.HasPrefix(trimmed, ">"),
+		})
+	}
+	return opts
+}
+
+// ResolveApprovalKeys maps a decision to safe terminal keystrokes using the observed
+// screen text (handling both numbered TUI menus like Codex/Grok/Agy and classic [y/n] prompts).
+// Returns ok=false when no safe mapping can be determined so callers never guess blindly.
+func ResolveApprovalKeys(_ Profile, decision, screen string) ([]string, bool) {
+	norm := strings.ToLower(strings.TrimSpace(decision))
+	opts := parseMenuOptions(screen)
+	if len(opts) > 0 {
+		return resolveMenuKeys(norm, opts, screen)
+	}
+	switch norm {
 	case "approve_once", "allow", "yes":
 		return []string{"y", "enter"}, true
 	case "approve_session", "allow_session", "always":
 		return []string{"a", "enter"}, true
 	case "deny", "reject", "no":
 		return []string{"n", "enter"}, true
+	default:
+		return nil, false
+	}
+}
+
+func resolveMenuKeys(norm string, opts []menuOption, screen string) ([]string, bool) {
+	lowerScreen := strings.ToLower(screen)
+	switch norm {
+	case "approve_once", "allow", "yes":
+		first := opts[0]
+		lbl := strings.ToLower(first.label)
+		if strings.Contains(lbl, "deny") || strings.Contains(lbl, "reject") ||
+			strings.Contains(lbl, "cancel") || strings.Contains(lbl, "back") {
+			return nil, false
+		}
+		if first.highlighted {
+			return []string{"enter"}, true
+		}
+		return []string{first.num, "enter"}, true
+
+	case "approve_session", "allow_session", "always":
+		for _, opt := range opts {
+			lbl := strings.ToLower(opt.label)
+			if strings.Contains(lbl, "always") || strings.Contains(lbl, "session") ||
+				strings.Contains(lbl, "trust all") || strings.Contains(lbl, "don't ask") {
+				if opt.highlighted {
+					return []string{"enter"}, true
+				}
+				return []string{opt.num, "enter"}, true
+			}
+		}
+		return nil, false
+
+	case "deny", "reject", "no":
+		if strings.Contains(lowerScreen, "esc") {
+			return []string{"esc"}, true
+		}
+		for _, opt := range opts {
+			lbl := strings.ToLower(opt.label)
+			if strings.Contains(lbl, "deny") || strings.Contains(lbl, "reject") ||
+				strings.Contains(lbl, "no") || strings.Contains(lbl, "cancel") ||
+				strings.Contains(lbl, "back") || strings.Contains(lbl, "without") {
+				if opt.highlighted {
+					return []string{"enter"}, true
+				}
+				return []string{opt.num, "enter"}, true
+			}
+		}
+		return nil, false
+
 	default:
 		return nil, false
 	}
@@ -120,7 +208,6 @@ func CleanScreen(raw string, maxLines int) string {
 	cleaned := make([]string, 0, len(rawLines))
 	prevBlank := false
 	for _, line := range rawLines {
-		// Keep only text after the last bare '\r' (terminal progress overwrite).
 		if idx := strings.LastIndexByte(line, '\r'); idx >= 0 {
 			line = line[idx+1:]
 		}
@@ -163,16 +250,20 @@ func ExtractAlert(state manager.State, cleanedScreen string, exitCode *int, nati
 		if summary == "" {
 			summary = "worker is waiting for permission approval"
 		}
-		return &AlertCard{
-			Kind:    "approval_required",
-			Summary: summary,
-			Excerpt: tailLines(cleanedScreen, 12),
-			Suggestions: []string{
+		suggestions := extractMenuSuggestions(cleanedScreen)
+		if len(suggestions) == 0 {
+			suggestions = []string{
 				"approve_once (allow once)",
 				"approve_session (allow for this session)",
 				"deny (reject)",
 				"or attach natively if options are non-standard",
-			},
+			}
+		}
+		return &AlertCard{
+			Kind:        "approval_required",
+			Summary:     summary,
+			Excerpt:     tailLines(cleanedScreen, 12),
+			Suggestions: suggestions,
 		}
 	case manager.StateNeedsInput:
 		summary := strings.TrimSpace(nativeHint)
@@ -193,6 +284,18 @@ func ExtractAlert(state manager.State, cleanedScreen string, exitCode *int, nati
 		}
 		return nil
 	}
+}
+
+func extractMenuSuggestions(screen string) []string {
+	opts := parseMenuOptions(screen)
+	if len(opts) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(opts))
+	for _, o := range opts {
+		out = append(out, fmt.Sprintf("%s. %s", o.num, o.label))
+	}
+	return out
 }
 
 func buildFailureAlert(cleanedScreen string, exitCode *int, nativeHint string) *AlertCard {

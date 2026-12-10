@@ -6,16 +6,22 @@
 
 ## 1. Antigravity（`agy` CLI / App）
 
+> 注意：`agy mcp add` 要求选项写在 `<name>` 之前。
+
 ```sh
-agy mcp add agent-bridge \
-  --transport http \
-  --url http://127.0.0.1:4792/mcp \
-  --header "Authorization: Bearer <BRIDGE_TOKEN>"
+agy mcp add -H "Authorization: Bearer $(cat ~/.agent-bridge/token)" agent-bridge http://127.0.0.1:4792/mcp
 ```
 
 ## 2. Codex（CLI / Desktop）
 
-在 `~/.codex/config.toml` 中增加（或使用 `codex mcp add`）：
+命令行一键添加（启动 Codex 前导出环境变量 `AGENT_BRIDGE_TOKEN`）：
+
+```sh
+export AGENT_BRIDGE_TOKEN="$(cat ~/.agent-bridge/token)"
+codex mcp add agent-bridge --url http://127.0.0.1:4792/mcp --bearer-token-env-var AGENT_BRIDGE_TOKEN
+```
+
+或直接在 `~/.codex/config.toml` 中配置：
 
 ```toml
 [mcp_servers.agent-bridge]

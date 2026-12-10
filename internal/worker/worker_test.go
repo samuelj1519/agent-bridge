@@ -2,6 +2,7 @@ package worker
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,6 +18,14 @@ func TestLookupAndLaunchCommand(t *testing.T) {
 		t.Fatalf("codex LaunchCommand = %q", got)
 	}
 
+	grok, err := Lookup("grok")
+	if err != nil {
+		t.Fatalf("Lookup(grok): %v", err)
+	}
+	if got := strings.Join(grok.LaunchCommand("audit"), " "); got != "grok audit" {
+		t.Fatalf("grok LaunchCommand = %q", got)
+	}
+
 	agy, err := Lookup("agy")
 	if err != nil {
 		t.Fatalf("Lookup(agy): %v", err)
@@ -27,6 +36,31 @@ func TestLookupAndLaunchCommand(t *testing.T) {
 
 	if _, err := Lookup("unknown-agent"); !errors.Is(err, ErrUnknownWorker) {
 		t.Fatalf("Lookup(unknown) err = %v; want ErrUnknownWorker", err)
+	}
+}
+
+func TestResolveApprovalKeys(t *testing.T) {
+	codex, _ := Lookup("codex")
+	trustScreen := "  Trust this folder?\n› 1. Trust and continue\n  2. Back\n  enter continue · esc back"
+	if keys, ok := ResolveApprovalKeys(codex, "approve_once", trustScreen); !ok || !slices.Equal(keys, []string{"enter"}) {
+		t.Fatalf("trust approve_once = %v, %v; want [enter], true", keys, ok)
+	}
+	if keys, ok := ResolveApprovalKeys(codex, "deny", trustScreen); !ok || !slices.Equal(keys, []string{"esc"}) {
+		t.Fatalf("trust deny = %v, %v; want [esc], true", keys, ok)
+	}
+	// Ambiguous approve_session must refuse to guess option 2 ("Back").
+	if keys, ok := ResolveApprovalKeys(codex, "approve_session", trustScreen); ok {
+		t.Fatalf("trust approve_session should be rejected, got %v", keys)
+	}
+
+	hooksScreen := "  Hooks need review\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting\n  enter confirm · esc skip"
+	if keys, ok := ResolveApprovalKeys(codex, "approve_session", hooksScreen); !ok || !slices.Equal(keys, []string{"2", "enter"}) {
+		t.Fatalf("hooks approve_session = %v, %v; want [2 enter], true", keys, ok)
+	}
+
+	ynScreen := "Allow command `go test`? [y/n]"
+	if keys, ok := ResolveApprovalKeys(codex, "approve_once", ynScreen); !ok || !slices.Equal(keys, []string{"y", "enter"}) {
+		t.Fatalf("yn approve_once = %v, %v; want [y enter], true", keys, ok)
 	}
 }
 
@@ -47,8 +81,9 @@ func TestCleanScreen(t *testing.T) {
 }
 
 func TestExtractAlert(t *testing.T) {
-	approval := ExtractAlert(manager.StateNeedsApproval, "Run `go test ./...`?\n[y/n]", nil, "Run go test")
-	if approval == nil || approval.Kind != "approval_required" || approval.Summary != "Run go test" {
+	codexMenu := "  Trust this folder?\n› 1. Trust and continue\n  2. Back"
+	approval := ExtractAlert(manager.StateNeedsApproval, codexMenu, nil, "startup/trust")
+	if approval == nil || approval.Kind != "approval_required" || len(approval.Suggestions) != 2 {
 		t.Fatalf("unexpected approval alert: %+v", approval)
 	}
 

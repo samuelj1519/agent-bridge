@@ -17,7 +17,6 @@ import (
 
 func startFakeCore(t *testing.T) (string, func(map[string]any)) {
 	t.Helper()
-	// Use a short directory under /tmp to stay well below macOS's 104-byte sun_path limit.
 	dir, err := os.MkdirTemp("/tmp", "ab-hc-")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -60,7 +59,7 @@ func startFakeCore(t *testing.T) (string, func(map[string]any)) {
 							"generation": 1,
 							"version":    "0.1.20",
 							"framed":     false,
-							"methods":    []string{"terminal.list", "terminal.run", "terminal.send", "terminal.keys", "terminal.read", "events.subscribe"},
+							"methods":    []string{"terminal.list", "terminal.get", "terminal.run", "terminal.send", "terminal.keys", "terminal.read", "events.subscribe"},
 							"features":   []string{},
 							"core":       map[string]any{"id": "core-test-1", "name": "test-mac"},
 						}
@@ -74,18 +73,34 @@ func startFakeCore(t *testing.T) (string, func(map[string]any)) {
 									"argv":    []string{"codex", "fix tests"},
 									"cwd":     "/tmp/repo",
 									"state":   "live",
-									"title":   "Codex Repo",
-									"status":  map[string]any{"app": "codex", "state": "blocked", "kind": "permission", "msg": "Run go test?"},
+									"title":   "",
+									"labels":  map[string]string{"bridge.title": "Codex Repo"},
+									"status":  nil,
+									"records": map[string]any{
+										"startup/trust": map[string]any{"app": "codex", "kind": "permission", "state": "blocked"},
+									},
 								},
 							},
 						}
+					case "terminal.get":
+						result = map[string]any{
+							"address": "t2",
+							"argv":    []string{"grok"},
+							"cwd":     "/tmp/repo",
+							"state":   "live",
+							"title":   "Grok Task",
+							"status":  map[string]any{"app": "grok", "state": "blocked", "kind": "permission", "msg": "Allow shell?"},
+						}
 					case "terminal.run":
+						var p map[string]any
+						_ = json.Unmarshal(req.Params, &p)
 						result = map[string]any{
 							"address": "t2",
 							"argv":    []string{"grok", "research"},
 							"cwd":     "/tmp/repo",
 							"state":   "live",
-							"title":   "Grok Task",
+							"name":    p["name"],
+							"labels":  p["labels"],
 							"status":  map[string]any{"app": "grok", "state": "working"},
 						}
 					case "terminal.read":
@@ -102,7 +117,6 @@ func startFakeCore(t *testing.T) (string, func(map[string]any)) {
 						mu.Lock()
 						subConn = c
 						mu.Unlock()
-						// Keep subscription open until client closes.
 						for scanner.Scan() {
 						}
 						return
@@ -139,6 +153,22 @@ func writeJSONLine(c net.Conn, v any) {
 	_, _ = c.Write(data)
 }
 
+func TestSafeTerminalName(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"Live test codex worker", "live-test-codex-worker"},
+		{"中文标题", ""},
+		{"t7", ""},
+		{"  My_Task.v1 / test  ", "my_task.v1-test"},
+	} {
+		if got := safeTerminalName(tc.in); got != tc.want {
+			t.Fatalf("safeTerminalName(%q) = %q; want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestAdapterOperationsAndSubscribe(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -151,20 +181,21 @@ func TestAdapterOperationsAndSubscribe(t *testing.T) {
 		t.Fatalf("Discover = %+v, err=%v", eps, err)
 	}
 
+	// Verify Codex sub-record `records["startup/trust"]` rolls up to StateNeedsApproval!
 	sessions, err := adapter.ListSessions(ctx, eps[0])
 	if err != nil || len(sessions) != 1 {
 		t.Fatalf("ListSessions = %+v, err=%v", sessions, err)
 	}
-	if sessions[0].State != manager.StateNeedsApproval || sessions[0].Worker != "codex" {
+	if sessions[0].State != manager.StateNeedsApproval || sessions[0].Worker != "codex" || sessions[0].Title != "Codex Repo" {
 		t.Fatalf("unexpected session: %+v", sessions[0])
 	}
 
 	spawned, err := adapter.SpawnSession(ctx, eps[0], manager.SpawnRequest{
 		Cwd:     "/tmp/repo",
 		Command: []string{"grok", "research"},
-		Title:   "Grok Task",
+		Title:   "Live Grok Research 调研",
 	})
-	if err != nil || spawned.NativeID != "t2" || spawned.State != manager.StateWorking {
+	if err != nil || spawned.NativeID != "t2" || spawned.State != manager.StateWorking || spawned.Title != "Live Grok Research 调研" {
 		t.Fatalf("SpawnSession = %+v, err=%v", spawned, err)
 	}
 
@@ -176,14 +207,14 @@ func TestAdapterOperationsAndSubscribe(t *testing.T) {
 	if err := adapter.SendInput(ctx, spawned, "continue"); err != nil {
 		t.Fatalf("SendInput: %v", err)
 	}
-	if err := adapter.SendKeys(ctx, sessions[0], []string{"y", "enter"}); err != nil {
+	if err := adapter.SendKeys(ctx, sessions[0], []string{"enter"}); err != nil {
 		t.Fatalf("SendKeys: %v", err)
 	}
 	if err := adapter.Interrupt(ctx, spawned, false); err != nil {
 		t.Fatalf("Interrupt: %v", err)
 	}
 
-	// Test live subscription push.
+	// Test real herdr-core 0.1.20 `{type, seq, terminal, data}` notification envelope.
 	subCtx, subCancel := context.WithCancel(ctx)
 	evCh := make(chan manager.Event, 4)
 	errCh := make(chan error, 1)
@@ -194,12 +225,12 @@ func TestAdapterOperationsAndSubscribe(t *testing.T) {
 	}()
 
 	pushEvent(map[string]any{
-		"terminal": map[string]any{
-			"address": "t2",
-			"argv":    []string{"grok"},
-			"cwd":     "/tmp/repo",
-			"state":   "live",
+		"type":     "status",
+		"seq":      42,
+		"terminal": "t2",
+		"data": map[string]any{
 			"status":  map[string]any{"app": "grok", "state": "blocked", "kind": "permission", "msg": "Allow shell?"},
+			"records": map[string]any{},
 		},
 	})
 
@@ -209,7 +240,23 @@ func TestAdapterOperationsAndSubscribe(t *testing.T) {
 			t.Fatalf("unexpected subscribed event: %+v", ev)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for subscribed event")
+		t.Fatal("timed out waiting for subscribed status event")
+	}
+
+	pushEvent(map[string]any{
+		"type":     "finished",
+		"seq":      43,
+		"terminal": "t2",
+		"data":     map[string]any{"exit_code": 1, "reason": "exited"},
+	})
+
+	select {
+	case ev := <-evCh:
+		if ev.NativeID != "t2" || ev.Kind != manager.EventSessionExited || ev.State != manager.StateFailed {
+			t.Fatalf("unexpected finished event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for finished event")
 	}
 
 	subCancel()

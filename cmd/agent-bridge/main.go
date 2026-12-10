@@ -24,12 +24,8 @@ import (
 	"github.com/samuelj1519/agent-bridge/internal/store"
 )
 
-var (
-	// ErrUnknownCommand indicates an unsupported top-level subcommand.
-	ErrUnknownCommand = errors.New("unknown command")
-	// ErrNotImplemented indicates a planned subcommand awaiting its milestone implementation.
-	ErrNotImplemented = errors.New("command not implemented yet")
-)
+// ErrUnknownCommand indicates an unsupported top-level subcommand.
+var ErrUnknownCommand = errors.New("unknown command")
 
 const usageText = `agent-bridge - personal AI fleet control hub
 
@@ -38,12 +34,12 @@ Usage:
 
 Commands:
   daemon    Run the local bridge daemon (Streamable HTTP MCP server)
-  status    Show active tasks, worker sessions, and pending alerts (M1 CLI)
-  start     Start a worker agent session via a local manager (M1 CLI)
-  send      Send a follow-up prompt to a running worker session (M1 CLI)
-  approve   Respond to a pending approval prompt (M1 CLI)
-  inspect   Inspect cleaned recent output for a session (M1 CLI)
-  watch     Wait for real-time state, approval, or failure events (M1 CLI)
+  status    Show active tasks, worker sessions, and pending alerts
+  start     Start a worker agent session via a local manager
+  send      Send a follow-up prompt to a running worker session
+  approve   Respond to a pending approval prompt (guarded by screen hash)
+  inspect   Inspect cleaned recent output for a session (or save handoff / stop)
+  watch     Wait for real-time state, approval, or failure events
 
 Flags:
   -h, --help      Show this help message
@@ -77,7 +73,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	case "daemon":
 		return runDaemon(ctx, args[1:], stdout)
 	case "status", "start", "send", "approve", "inspect", "watch":
-		return fmt.Errorf("%s: %w (use MCP endpoint from 'agent-bridge daemon'; thin CLI lands in M1)", args[0], ErrNotImplemented)
+		return runClientTool(ctx, args[0], args[1:], stdout)
 	default:
 		return fmt.Errorf("%w: %q (run 'agent-bridge --help')", ErrUnknownCommand, args[0])
 	}
