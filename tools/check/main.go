@@ -99,10 +99,12 @@ func checkDSHPlugin(requireDevDeps bool) error {
 	}
 	nodeModules := filepath.Join(pluginDir, "node_modules")
 	if _, err := os.Stat(nodeModules); err != nil {
-		if requireDevDeps {
-			return fmt.Errorf("missing %s (run 'npm --prefix %s ci' before full checks)", nodeModules, pluginDir)
+		if !requireDevDeps {
+			return nil
 		}
-		return nil
+		if err := execCmd("npm", "--prefix", pluginDir, "ci", "--prefer-offline", "--no-audit", "--no-fund"); err != nil {
+			return fmt.Errorf("install plugin devDependencies in %s: %w", pluginDir, err)
+		}
 	}
 	if err := execCmd("npm", "--prefix", pluginDir, "run", "typecheck"); err != nil {
 		return err
