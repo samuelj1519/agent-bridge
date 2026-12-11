@@ -27,9 +27,13 @@ export function createBridgeRpcHandler(deps) {
         const qs = params.toString();
         const dshSid = body.dshSessionId ? String(body.dshSessionId) : '';
         if (dshSid && body.workspaceCwd) {
+          // Never allow caller-supplied workspaceCwd to overwrite a live agent's authoritative meta.cwd.
+          const agentsSvc = typeof ctx?.get === 'function' ? ctx.get('agents') : ctx?.agents;
+          const liveCwd = String(agentsSvc?.get?.(dshSid)?.session?.meta?.cwd || '').trim();
+          const effectiveCwd = liveCwd || String(body.workspaceCwd).trim();
           const cur = watch.getPolicy(dshSid);
-          if (cur.cwd !== String(body.workspaceCwd)) {
-            watch.setPolicy(dshSid, { cwd: String(body.workspaceCwd) });
+          if (effectiveCwd && cur.cwd !== effectiveCwd) {
+            watch.setPolicy(dshSid, { cwd: effectiveCwd });
           }
         }
         const status = await bridge.request('GET', `/api/status${qs ? `?${qs}` : ''}`, undefined, signal);
@@ -180,16 +184,17 @@ export function createBridgeRpcHandler(deps) {
         return { ok: true, value: out };
       }
       case 'agentBridge/spaceGit': {
-        const dshSid = String(body.dshSessionId || '');
+        const dshSid = String(body.dshSessionId || '').trim();
         const reqCwd = String(body.cwd || '').trim();
         if (!reqCwd) {
           return { ok: true, value: { is_git: false } };
         }
-        // Enforce DSH session workspace scoping so spaceGit cannot probe arbitrary host directories.
+        // Fail closed: require an active DSH session with a bound workspace cwd and canonical path match
+        // so spaceGit cannot probe arbitrary host directories or escape via `..` / symlinks.
         const agentsSvc = typeof ctx?.get === 'function' ? ctx.get('agents') : ctx?.agents;
         const liveAgent = dshSid ? agentsSvc?.get?.(dshSid) : null;
         const boundCwd = String(liveAgent?.session?.meta?.cwd || (dshSid ? watch.getPolicy(dshSid).cwd : '') || '').trim();
-        if (boundCwd && !matchesWorkspacePath(reqCwd, boundCwd)) {
+        if (!dshSid || !boundCwd || !matchesWorkspacePath(reqCwd, boundCwd)) {
           return {
             ok: false,
             error: {

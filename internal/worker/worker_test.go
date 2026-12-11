@@ -206,11 +206,16 @@ func TestCleanScreenAndSanitizeANSI(t *testing.T) {
 		t.Fatalf("CleanScreen(SanitizeANSI) = %q; want %q", CleanScreen(san, 20), cleaned)
 	}
 
-	// 3. SGR opened on earlier sliced lines or before \r must be carried forward cleanly.
+	// 3. SGR opened on earlier sliced lines or before \r on any line must be carried forward cleanly.
 	multi := "\x1b[31mheader\nstill red\nold\rnew red"
 	sliced := SanitizeANSI(multi, 2)
 	if !strings.HasPrefix(sliced, "\x1b[31mstill red\n") || !strings.Contains(sliced, "new red") || strings.Contains(sliced, "old") {
 		t.Fatalf("SanitizeANSI(slice+cr) = %q", sliced)
+	}
+	crSecondLine := "hello\n\x1b[31mold\rnew"
+	gotCR := SanitizeANSI(crSecondLine, 5)
+	if gotCR != "hello\n\x1b[31mnew" {
+		t.Fatalf("SanitizeANSI(cr on line > 0) = %q; want %q", gotCR, "hello\n\x1b[31mnew")
 	}
 
 	// 4. UTF-8 rune and SGR boundary safe truncation on >4KiB line.

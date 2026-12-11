@@ -366,11 +366,17 @@ func SanitizeANSI(raw string, maxLines int) string {
 
 	var b strings.Builder
 	totalTruncated := false
+	emittedSGR := ""
 	for i, item := range kept {
 		lineText := item.text
-		if i == 0 && item.sgrBefore != "" && lineText != "" {
-			lineText = item.sgrBefore + lineText
+		if lineText != "" && item.sgrBefore != emittedSGR {
+			if item.sgrBefore == "" {
+				lineText = "\x1b[0m" + lineText
+			} else {
+				lineText = item.sgrBefore + lineText
+			}
 		}
+		emittedSGR = foldSGR(item.sgrBefore, item.text)
 		lineText, lineCut := truncateANSISafe(lineText, maxANSILineBytes)
 		if lineCut {
 			lineText += "\x1b[0m"

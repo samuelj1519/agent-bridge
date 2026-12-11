@@ -177,6 +177,14 @@ func TestSpaceGitSecurityAndEdgeCases(t *testing.T) {
 	if r, _ := getGit(repo, "escape_link"); r.StatusCode != http.StatusForbidden {
 		t.Fatalf("escape_link status = %d; want 403", r.StatusCode)
 	}
+
+	// 4. Git timeout maps explicitly to HTTP 504 Gateway Timeout (bypassing writeJSON default 400).
+	expiredCtx, expiredCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expiredCancel()
+	_, statusCode, err := inspectSpaceGit(expiredCtx, repo, "")
+	if statusCode != http.StatusGatewayTimeout || err == nil {
+		t.Fatalf("inspectSpaceGit(expired ctx) = status %d, err=%v; want 504", statusCode, err)
+	}
 }
 
 func TestSpaceFeedPaginationAndToolHooks(t *testing.T) {

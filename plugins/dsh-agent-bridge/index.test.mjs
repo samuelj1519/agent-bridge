@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
@@ -32,6 +33,8 @@ test('normalizeDaemonUrl allows loopback and rejects remote hosts', () => {
   assert.equal(matchesWorkspacePath('/repo/app.worktrees/feat', '/repo/app'), true);
   assert.equal(matchesWorkspacePath('/repo/app2', '/repo/app'), false);
   assert.equal(matchesWorkspacePath('/repo/friday', '/repo/agent-bridge'), false);
+  assert.equal(matchesWorkspacePath('/repo/app/../../etc', '/repo/app'), false);
+  assert.equal(matchesWorkspacePath('relative/app', '/repo/app'), false);
 });
 
 test('parseWatchArgs and parseApproveArgs handle shorthand and invalid forms', () => {
@@ -438,6 +441,67 @@ test('host-rpc.js enforces spaceGit workspace boundary and wires inspectBatch, s
   await handler('agentBridge/taskPlan', { taskId: 't-1', planNodes: [] });
   const clearCall = calls.at(-1);
   assert.deepEqual(clearCall.body, { task_id: 't-1', plan_nodes: [] });
+
+  watch.dispose();
+});
+
+test('host-rpc.js spaceGit fails closed on traversal, symlink escape, missing session, and spoofed status cwd', async () => {
+  const { createBridgeRpcHandler } = await import('./host-rpc.js');
+  const calls = [];
+  const watch = new WatchCoordinator();
+  watch.setPolicy('dsh-1', { cwd: '/repo/project' });
+
+  const handler = createBridgeRpcHandler({
+    bridge: {
+      request: async (method, urlPath, body) => {
+        calls.push({ method, urlPath, body });
+        return { ok: true };
+      },
+    },
+    watch,
+    ctx: {
+      get: (svc) => (svc === 'agents' ? { get: (id) => (id === 'dsh-1' ? { session: { meta: { cwd: '/repo/project' } } } : null) } : null),
+    },
+    observedHashes: new Map(),
+    ownedSessionsByDsh: new Map(),
+    ownedTasksByDsh: new Map(),
+    recordOwnedByDsh: () => {},
+    recordObservedFromStatus: () => {},
+    matchesWorkspacePath,
+    makeUserMessage: (text, source) => ({ id: 'm1', role: 'user', content: [{ type: 'text', text }], source }),
+  });
+
+  const deniedTraversal = await handler('agentBridge/spaceGit', { dshSessionId: 'dsh-1', cwd: '/repo/project/../../etc' });
+  assert.equal(deniedTraversal.ok, false);
+  assert.equal(deniedTraversal.error.code, 'agent-bridge/forbidden-workspace');
+
+  const deniedNoSid = await handler('agentBridge/spaceGit', { cwd: '/etc' });
+  assert.equal(deniedNoSid.ok, false);
+  assert.equal(deniedNoSid.error.code, 'agent-bridge/forbidden-workspace');
+
+  const deniedUnknownSid = await handler('agentBridge/spaceGit', { dshSessionId: 'dsh-unknown', cwd: '/etc' });
+  assert.equal(deniedUnknownSid.ok, false);
+  assert.equal(deniedUnknownSid.error.code, 'agent-bridge/forbidden-workspace');
+
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-ws-test-'));
+  try {
+    const wsDir = path.join(tmpBase, 'ws');
+    const outsideDir = path.join(tmpBase, 'outside');
+    fs.mkdirSync(wsDir);
+    fs.mkdirSync(outsideDir);
+    const linkDir = path.join(wsDir, 'escape-link');
+    fs.symlinkSync(outsideDir, linkDir);
+    assert.equal(matchesWorkspacePath(linkDir, wsDir), false);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+
+  // Live agent meta.cwd cannot be overwritten by spoofed status workspaceCwd.
+  await handler('agentBridge/status', { dshSessionId: 'dsh-1', workspaceCwd: '/etc' });
+  const deniedAfterSpoof = await handler('agentBridge/spaceGit', { dshSessionId: 'dsh-1', cwd: '/etc' });
+  assert.equal(deniedAfterSpoof.ok, false);
+  assert.equal(deniedAfterSpoof.error.code, 'agent-bridge/forbidden-workspace');
+  assert.equal(calls.filter((c) => c.urlPath.startsWith('/api/space/git')).length, 0);
 
   watch.dispose();
 });

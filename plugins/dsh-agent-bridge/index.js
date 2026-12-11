@@ -95,14 +95,26 @@ export function parseApproveArgs(rawInput) {
   return { error: 'Usage: /approve <once|session|deny> [session_id]' };
 }
 
+export function canonicalizeWorkspacePath(rawPath) {
+  const raw = String(rawPath ?? '').trim();
+  if (!raw || !path.isAbsolute(raw)) return '';
+  const resolved = path.resolve(raw);
+  try {
+    return fs.realpathSync(resolved).replace(/\/+$/, '') || '/';
+  } catch {
+    return resolved.replace(/\/+$/, '') || '/';
+  }
+}
+
 export function matchesWorkspacePath(sessionCwd, workspaceCwd) {
-  const ws = String(workspaceCwd ?? '').trim().replace(/\/+$/, '');
-  const sc = String(sessionCwd ?? '').trim().replace(/\/+$/, '');
+  const ws = canonicalizeWorkspacePath(workspaceCwd);
+  const sc = canonicalizeWorkspacePath(sessionCwd);
   if (!ws || !sc) return false;
   if (sc === ws) return true;
-  if (sc.startsWith(ws + '/')) return true;
-  // Also match git worktrees named `<ws>-*` or `<ws>.worktrees/*` sharing the same workspace prefix.
-  if (sc.startsWith(ws + '.worktrees/')) return true;
+  if (ws === '/') return true;
+  if (sc.startsWith(ws + path.sep)) return true;
+  // Also match sibling git worktrees under `<ws>.worktrees/*`.
+  if (sc.startsWith(ws + '.worktrees' + path.sep)) return true;
   return false;
 }
 
