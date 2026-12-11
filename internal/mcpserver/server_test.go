@@ -21,6 +21,7 @@ type fakeAdapter struct {
 	mu       sync.Mutex
 	sessions []manager.Session
 	screen   string
+	readErr  error
 	sendErr  error
 	sentText []string
 	sentKeys [][]string
@@ -82,7 +83,11 @@ func (f *fakeAdapter) Interrupt(context.Context, manager.Session, bool) error { 
 func (f *fakeAdapter) ReadScreen(context.Context, manager.Session, int) (manager.ScreenSnapshot, error) {
 	f.mu.Lock()
 	text := f.screen
+	readErr := f.readErr
 	f.mu.Unlock()
+	if readErr != nil {
+		return manager.ScreenSnapshot{}, readErr
+	}
 	return manager.ScreenSnapshot{
 		Text:       text,
 		ScreenHash: manager.HashScreen(text),
@@ -372,6 +377,92 @@ func TestInspectApproveHashParityAndSendRollback(t *testing.T) {
 	res, err := hub.Send(ctx, SendInput{SessionID: started.SessionID, Text: "retry me", IdempotencyKey: "k-retry"})
 	if err != nil || !res.Sent || res.Duplicate {
 		t.Fatalf("retry Send after transient error = %+v, err=%v; want Sent=true Duplicate=false", res, err)
+	}
+}
+
+func TestPostApproveWatchDoesNotRefireAndTaskArchival(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "bridge.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	fake := &fakeAdapter{screen: "Allow test? [y/n]"}
+	hub := NewHub(st, fake)
+
+	// Relative cwd must be rejected.
+	if _, err := hub.Start(ctx, StartInput{Worker: "codex", Cwd: "relative/dir", Prompt: "hi"}); err == nil {
+		t.Fatal("expected relative cwd to be rejected")
+	}
+
+	started, err := hub.Start(ctx, StartInput{Worker: "codex", Cwd: "/tmp/repo", Prompt: "run"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := st.UpdateSessionState(ctx, started.SessionID, string(manager.StateNeedsApproval), ""); err != nil {
+		t.Fatalf("UpdateSessionState: %v", err)
+	}
+	insp, err := hub.Inspect(ctx, InspectInput{SessionID: started.SessionID})
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if _, err := hub.Approve(ctx, ApproveInput{
+		SessionID:          started.SessionID,
+		Decision:           "approve_once",
+		ExpectedScreenHash: insp.ScreenHash,
+	}); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	// Immediate Watch after Approve must NOT return stale needs_approval.
+	watchOut, err := hub.Watch(ctx, WatchInput{SessionID: started.SessionID, TimeoutSec: 1})
+	if err != nil || !watchOut.TimedOut {
+		t.Fatalf("Watch immediately after Approve = %+v, err=%v; want TimedOut=true (not stale needs_approval)", watchOut, err)
+	}
+
+	// Vanished backend session reconciles to exited on Sync (ensure updated_at < sync snapshotAt).
+	time.Sleep(5 * time.Millisecond)
+	fake.mu.Lock()
+	fake.sessions = nil
+	fake.readErr = errors.New("terminal closed")
+	fake.mu.Unlock()
+	if _, err := hub.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	gotSess, err := st.GetSession(ctx, started.SessionID)
+	if err != nil || gotSess.State != string(manager.StateExited) {
+		t.Fatalf("after Sync vanished session = %+v, err=%v; want exited", gotSess, err)
+	}
+
+	// Inspect with handoff_note + task_status=done succeeds even when ReadScreen fails on closed terminal.
+	doneOut, err := hub.Inspect(ctx, InspectInput{
+		SessionID:   started.SessionID,
+		HandoffNote: "All tests passed",
+		TaskStatus:  "done",
+	})
+	if err != nil || doneOut.TaskStatus != "done" || doneOut.HandoffNote != "All tests passed" {
+		t.Fatalf("Inspect archive on closed terminal = %+v, err=%v", doneOut, err)
+	}
+
+	status, err := hub.Status(ctx, StatusInput{})
+	if err != nil || len(status.Tasks) != 0 || len(status.Sessions) != 0 {
+		t.Fatalf("Status after archiving task = %+v, err=%v; want 0 active tasks and 0 archived task sessions", status, err)
+	}
+
+	// Starting a new session on recycled native_id 't1' must NOT inherit stale 'exited' state,
+	// and Inspect(stop=true) when terminal closes during stop must succeed gracefully.
+	started2, err := hub.Start(ctx, StartInput{Worker: "codex", Cwd: "/tmp/repo", Prompt: "stop me"})
+	if err != nil {
+		t.Fatalf("Start(2): %v", err)
+	}
+	if started2.State != string(manager.StateWorking) {
+		t.Fatalf("Start(2) recycled native_id inherited stale state %q; want working", started2.State)
+	}
+	if stopOut, err := hub.Inspect(ctx, InspectInput{SessionID: started2.SessionID, Stop: true}); err != nil || !stopOut.Stopped {
+		t.Fatalf("Inspect(stop=true) on closed terminal = %+v, err=%v; want Stopped=true", stopOut, err)
 	}
 }
 

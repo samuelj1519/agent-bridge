@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +26,7 @@ type Signal struct {
 	SessionID string        `json:"session_id"`
 	TaskID    string        `json:"task_id,omitempty"`
 	State     manager.State `json:"state"`
+	ExitCode  *int          `json:"exit_code,omitempty"`
 	Detail    string        `json:"detail,omitempty"`
 }
 
@@ -76,16 +79,21 @@ func (h *Hub) sessionLock(sessionID string) *sync.Mutex {
 // StartSubscriptions discovers live managers, subscribes to their event streams,
 // and periodically discovers newly started managers until ctx is canceled.
 func (h *Hub) StartSubscriptions(ctx context.Context) int {
+	_ = h.store.PruneOldRecords(ctx, time.Now().UTC().Add(-7*24*time.Hour))
 	started := h.subscribeDiscovered(ctx)
 	go func() {
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
+		discoverTicker := time.NewTicker(15 * time.Second)
+		pruneTicker := time.NewTicker(1 * time.Hour)
+		defer discoverTicker.Stop()
+		defer pruneTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-discoverTicker.C:
 				h.subscribeDiscovered(ctx)
+			case <-pruneTicker.C:
+				_ = h.store.PruneOldRecords(ctx, time.Now().UTC().Add(-7*24*time.Hour))
 			}
 		}
 	}()
@@ -131,27 +139,10 @@ func (h *Hub) watchEndpoint(ctx context.Context, adapter manager.Adapter, ep man
 		delete(h.subscribed, key)
 		h.mu.Unlock()
 	}()
-	reconnecting := false
 	for {
-		if reconnecting {
-			// Resync live sessions on reconnect so missed state transitions are recovered.
-			if sessions, err := adapter.ListSessions(ctx, ep); err == nil {
-				for _, ns := range sessions {
-					_, _ = h.store.UpsertSession(ctx, store.Session{
-						ID:              newID("s"),
-						ManagerKind:     string(ns.Manager),
-						ManagerEndpoint: ns.Endpoint,
-						NativeID:        ns.NativeID,
-						WorkerKind:      ns.Worker,
-						Title:           ns.Title,
-						Cwd:             ns.Cwd,
-						State:           string(ns.State),
-						AttachCmd:       ns.AttachCmd,
-						UpdatedAt:       ns.UpdatedAt,
-					})
-				}
-			}
-		}
+		// Sync live sessions on both initial connect and reconnect so pre-existing
+		// panes are discovered and vanished sessions reconcile to exited.
+		h.syncEndpoint(ctx, adapter, ep)
 		err := adapter.Subscribe(ctx, ep, func(ev manager.Event) {
 			h.handleManagerEvent(ctx, ev)
 		})
@@ -159,7 +150,6 @@ func (h *Hub) watchEndpoint(ctx context.Context, adapter manager.Adapter, ep man
 			return
 		}
 		_ = err
-		reconnecting = true
 		select {
 		case <-ctx.Done():
 			return
@@ -168,26 +158,62 @@ func (h *Hub) watchEndpoint(ctx context.Context, adapter manager.Adapter, ep man
 	}
 }
 
+func (h *Hub) syncEndpoint(ctx context.Context, adapter manager.Adapter, ep manager.Endpoint) {
+	snapshotAt := time.Now().UTC()
+	sessions, err := adapter.ListSessions(ctx, ep)
+	if err != nil {
+		return
+	}
+	live := make(map[string]bool, len(sessions))
+	for _, ns := range sessions {
+		live[ns.NativeID] = true
+		_, _ = h.store.UpsertSession(ctx, store.Session{
+			ID:              newID("s"),
+			ManagerKind:     string(ns.Manager),
+			ManagerEndpoint: ns.Endpoint,
+			NativeID:        ns.NativeID,
+			WorkerKind:      ns.Worker,
+			Title:           ns.Title,
+			Cwd:             ns.Cwd,
+			State:           string(ns.State),
+			AttachCmd:       ns.AttachCmd,
+			UpdatedAt:       ns.UpdatedAt,
+		})
+	}
+	_ = h.store.MarkMissingSessionsExited(ctx, string(ep.Kind), ep.Address, live, snapshotAt)
+}
+
 func (h *Hub) handleManagerEvent(ctx context.Context, ev manager.Event) {
 	if ev.NativeID == "" {
 		return
 	}
+	prev, prevErr := h.store.GetSessionByNative(ctx, string(ev.Manager), ev.Endpoint, ev.NativeID)
 	sess, err := h.store.UpsertSession(ctx, store.Session{
 		ID:              newID("s"),
 		ManagerKind:     string(ev.Manager),
 		ManagerEndpoint: ev.Endpoint,
 		NativeID:        ev.NativeID,
+		WorkerKind:      ev.Worker,
+		Title:           ev.Title,
+		Cwd:             ev.Cwd,
 		State:           string(ev.State),
-		AttachCmd:       defaultAttachCmd(ev.Manager, ev.NativeID),
+		AttachCmd:       defaultAttachCmd(ev.Manager, ev.Endpoint, ev.NativeID),
 		UpdatedAt:       ev.Timestamp,
 	})
 	if err != nil {
 		return
 	}
-	payload, _ := json.Marshal(map[string]any{
+	if prevErr == nil && prev.State == string(ev.State) && strings.TrimSpace(ev.Detail) == "" && ev.Kind == manager.EventStateChanged {
+		return
+	}
+	payloadMap := map[string]any{
 		"state":  ev.State,
 		"detail": ev.Detail,
-	})
+	}
+	if ev.ExitCode != nil {
+		payloadMap["exit_code"] = *ev.ExitCode
+	}
+	payload, _ := json.Marshal(payloadMap)
 	_, _, _ = h.store.AppendEvent(ctx, store.Event{
 		SessionID:   sess.ID,
 		TaskID:      sess.TaskID,
@@ -198,6 +224,7 @@ func (h *Hub) handleManagerEvent(ctx context.Context, ev manager.Event) {
 		SessionID: sess.ID,
 		TaskID:    sess.TaskID,
 		State:     ev.State,
+		ExitCode:  ev.ExitCode,
 		Detail:    ev.Detail,
 	})
 }
@@ -218,7 +245,7 @@ func (h *Hub) addWaiter() (int, chan Signal) {
 	defer h.mu.Unlock()
 	h.nextID++
 	id := h.nextID
-	ch := make(chan Signal, 16)
+	ch := make(chan Signal, 128)
 	h.waiters[id] = ch
 	return id, ch
 }
@@ -239,24 +266,7 @@ func (h *Hub) Sync(ctx context.Context) ([]manager.Endpoint, error) {
 		}
 		allEndpoints = append(allEndpoints, eps...)
 		for _, ep := range eps {
-			sessions, err := adapter.ListSessions(ctx, ep)
-			if err != nil {
-				continue
-			}
-			for _, ns := range sessions {
-				_, _ = h.store.UpsertSession(ctx, store.Session{
-					ID:              newID("s"),
-					ManagerKind:     string(ns.Manager),
-					ManagerEndpoint: ns.Endpoint,
-					NativeID:        ns.NativeID,
-					WorkerKind:      ns.Worker,
-					Title:           ns.Title,
-					Cwd:             ns.Cwd,
-					State:           string(ns.State),
-					AttachCmd:       ns.AttachCmd,
-					UpdatedAt:       ns.UpdatedAt,
-				})
-			}
+			h.syncEndpoint(ctx, adapter, ep)
 		}
 	}
 	return allEndpoints, nil
@@ -306,15 +316,24 @@ func (h *Hub) Status(ctx context.Context, in StatusInput) (StatusOutput, error) 
 	eps, _ := h.Sync(ctx)
 	managers := make([]string, 0, len(eps))
 	for _, ep := range eps {
-		managers = append(managers, fmt.Sprintf("%s@%s (%s)", ep.Kind, ep.Version, ep.Address))
+		loc := ep.Address
+		if loc == "" {
+			loc = ep.ID
+		}
+		if loc == "" {
+			loc = "default"
+		}
+		managers = append(managers, fmt.Sprintf("%s@%s (%s)", ep.Kind, ep.Version, loc))
 	}
 
 	tasks, err := h.store.ListTasks(ctx, false)
 	if err != nil {
 		return StatusOutput{}, err
 	}
+	activeTaskIDs := make(map[string]bool, len(tasks))
 	taskViews := make([]TaskSummary, 0, len(tasks))
 	for _, t := range tasks {
+		activeTaskIDs[t.ID] = true
 		if in.TaskID != "" && t.ID != in.TaskID {
 			continue
 		}
@@ -336,6 +355,14 @@ func (h *Hub) Status(ctx context.Context, in StatusInput) (StatusOutput, error) 
 	sessViews := make([]SessionSummary, 0, len(sessions))
 	for _, s := range sessions {
 		st := manager.State(s.State)
+		if in.TaskID == "" {
+			if s.TaskID != "" && !activeTaskIDs[s.TaskID] {
+				continue
+			}
+			if s.TaskID == "" && st == manager.StateExited && time.Since(s.UpdatedAt) > 2*time.Hour {
+				continue
+			}
+		}
 		needsAttention := st == manager.StateNeedsApproval || st == manager.StateNeedsInput || st == manager.StateFailed
 		if in.OnlyAlerts && !needsAttention {
 			continue
@@ -346,8 +373,10 @@ func (h *Hub) Status(ctx context.Context, in StatusInput) (StatusOutput, error) 
 				if snap, err := adapter.ReadScreen(ctx, toManagerSession(s), approvalHashLines); err == nil {
 					hash := canonicalScreenHash(snap.Text)
 					view.ScreenHash = hash
-					_ = h.store.UpdateSessionState(ctx, s.ID, s.State, hash)
+					_ = h.store.UpdateSessionScreenHash(ctx, s.ID, hash)
 					view.Alert = worker.ExtractAlert(st, snap.Text, nil, "")
+				} else {
+					view.Alert = worker.ExtractAlert(st, "", nil, "")
 				}
 			}
 		}
@@ -385,8 +414,9 @@ type StartOutput struct {
 
 // Start creates or binds a task and launches a worker session through a discovered manager.
 func (h *Hub) Start(ctx context.Context, in StartInput) (StartOutput, error) {
-	if strings.TrimSpace(in.Cwd) == "" {
-		return StartOutput{}, errors.New("cwd is required")
+	cwd, err := normalizeCwd(in.Cwd)
+	if err != nil {
+		return StartOutput{}, err
 	}
 	prof, err := worker.Lookup(in.Worker)
 	if err != nil {
@@ -409,7 +439,7 @@ func (h *Hub) Start(ctx context.Context, in StartInput) (StartOutput, error) {
 			ID:            taskID,
 			Title:         title,
 			Goal:          strings.TrimSpace(in.Prompt),
-			WorkspaceDir:  in.Cwd,
+			WorkspaceDir:  cwd,
 			LastUserAgent: strings.TrimSpace(in.UserAgent),
 		})
 		if err != nil {
@@ -420,8 +450,9 @@ func (h *Hub) Start(ctx context.Context, in StartInput) (StartOutput, error) {
 		return StartOutput{}, fmt.Errorf("lookup task %s: %w", taskID, err)
 	}
 
+	spawnStartedAt := time.Now().UTC()
 	spawned, err := adapter.SpawnSession(ctx, ep, manager.SpawnRequest{
-		Cwd:     in.Cwd,
+		Cwd:     cwd,
 		Command: prof.LaunchCommand(in.Prompt),
 		Title:   title,
 		Labels: map[string]string{
@@ -436,6 +467,18 @@ func (h *Hub) Start(ctx context.Context, in StartInput) (StartOutput, error) {
 		return StartOutput{}, err
 	}
 
+	// Preserve fast live subscription state (e.g., immediate approval prompt or crash)
+	// that arrived during this SpawnSession call, ignoring any stale prior row with a recycled native_id.
+	stateToSave := spawned.State
+	rebroadcastEarly := false
+	if existing, getErr := h.store.GetSessionByNative(ctx, string(spawned.Manager), spawned.Endpoint, spawned.NativeID); getErr == nil {
+		existingState := manager.State(existing.State)
+		if !existing.UpdatedAt.Before(spawnStartedAt) && isHigherPriorityStartState(existingState) && !isHigherPriorityStartState(spawned.State) {
+			stateToSave = existingState
+			rebroadcastEarly = true
+		}
+	}
+
 	saved, err := h.store.UpsertSession(ctx, store.Session{
 		ID:              newID("s"),
 		TaskID:          taskID,
@@ -444,8 +487,8 @@ func (h *Hub) Start(ctx context.Context, in StartInput) (StartOutput, error) {
 		NativeID:        spawned.NativeID,
 		WorkerKind:      prof.Name,
 		Title:           title,
-		Cwd:             in.Cwd,
-		State:           string(spawned.State),
+		Cwd:             cwd,
+		State:           string(stateToSave),
 		AttachCmd:       spawned.AttachCmd,
 		UpdatedAt:       time.Now().UTC(),
 	})
@@ -459,6 +502,13 @@ func (h *Hub) Start(ctx context.Context, in StartInput) (StartOutput, error) {
 		Kind:        "session_started",
 		PayloadJSON: string(payload),
 	})
+	if rebroadcastEarly {
+		h.broadcast(Signal{
+			SessionID: saved.ID,
+			TaskID:    taskID,
+			State:     stateToSave,
+		})
+	}
 
 	return StartOutput{
 		TaskID:    taskID,
@@ -610,6 +660,14 @@ func (h *Hub) Approve(ctx context.Context, in ApproveInput) (ApproveOutput, erro
 	if err := adapter.SendKeys(ctx, toManagerSession(sess), keys); err != nil {
 		return ApproveOutput{}, err
 	}
+	// Optimistically transition out of needs_approval so an immediate bridge_watch
+	// does not re-trigger on the approval prompt that was just resolved.
+	_ = h.store.UpdateSessionState(ctx, sess.ID, string(manager.StateWorking), "")
+	h.broadcast(Signal{
+		SessionID: sess.ID,
+		TaskID:    sess.TaskID,
+		State:     manager.StateWorking,
+	})
 	payload, _ := json.Marshal(map[string]any{"decision": in.Decision, "keys": keys, "screen_hash": hash})
 	_, _, _ = h.store.AppendEvent(ctx, store.Event{
 		SessionID:   sess.ID,
@@ -632,6 +690,7 @@ type InspectInput struct {
 	SessionID   string `json:"session_id" jsonschema:"target Bridge session ID"`
 	Lines       int    `json:"lines,omitempty" jsonschema:"cleaned tail lines to return (default 40)"`
 	HandoffNote string `json:"handoff_note,omitempty" jsonschema:"optional concise progress summary saved to the task for seamless User Agent switching"`
+	TaskStatus  string `json:"task_status,omitempty" jsonschema:"optional task status update: active, paused, or done"`
 	UserAgent   string `json:"user_agent,omitempty" jsonschema:"optional caller label when saving handoff_note"`
 	Stop        bool   `json:"stop,omitempty" jsonschema:"interrupt the running worker session"`
 	ForceKill   bool   `json:"force_kill,omitempty" jsonschema:"force-kill the terminal when stop is true"`
@@ -644,10 +703,22 @@ type InspectOutput struct {
 	ScreenHash  string            `json:"screen_hash"`
 	Alert       *worker.AlertCard `json:"alert,omitempty"`
 	HandoffNote string            `json:"handoff_note,omitempty"`
+	TaskStatus  string            `json:"task_status,omitempty"`
 	Stopped     bool              `json:"stopped,omitempty"`
 }
 
-// Inspect reads cleaned screen output, optionally updates the task handoff summary or stops the worker.
+// SetTaskStatus validates and updates a task's status (active, paused, or done).
+func (h *Hub) SetTaskStatus(ctx context.Context, taskID, status string) error {
+	norm := strings.ToLower(strings.TrimSpace(status))
+	switch norm {
+	case "active", "paused", "done":
+	default:
+		return fmt.Errorf("invalid task_status %q (must be active, paused, or done)", status)
+	}
+	return h.store.UpdateTaskStatus(ctx, strings.TrimSpace(taskID), norm)
+}
+
+// Inspect reads cleaned screen output, optionally updates the task handoff summary, task status, or stops the worker.
 func (h *Hub) Inspect(ctx context.Context, in InspectInput) (InspectOutput, error) {
 	sess, adapter, err := h.resolveSession(ctx, in.SessionID)
 	if err != nil {
@@ -662,10 +733,22 @@ func (h *Hub) Inspect(ctx context.Context, in InspectInput) (InspectOutput, erro
 		stopped = true
 	}
 
+	savedTaskMeta := false
 	if note := strings.TrimSpace(in.HandoffNote); note != "" && sess.TaskID != "" {
 		if err := h.store.UpdateTaskHandoff(ctx, sess.TaskID, note, strings.TrimSpace(in.UserAgent)); err != nil {
 			return InspectOutput{}, err
 		}
+		savedTaskMeta = true
+	}
+	taskStatus := strings.ToLower(strings.TrimSpace(in.TaskStatus))
+	if taskStatus != "" {
+		if sess.TaskID == "" {
+			return InspectOutput{}, errors.New("session is not bound to a task")
+		}
+		if err := h.SetTaskStatus(ctx, sess.TaskID, taskStatus); err != nil {
+			return InspectOutput{}, err
+		}
+		savedTaskMeta = true
 	}
 
 	lines := in.Lines
@@ -678,10 +761,25 @@ func (h *Hub) Inspect(ctx context.Context, in InspectInput) (InspectOutput, erro
 	}
 	snap, err := adapter.ReadScreen(ctx, toManagerSession(sess), readLines)
 	if err != nil {
+		st := manager.State(sess.State)
+		if savedTaskMeta || stopped || st == manager.StateExited || st == manager.StateFailed {
+			view := toSessionSummary(sess)
+			alert := worker.ExtractAlert(st, "", nil, "")
+			view.Alert = alert
+			return InspectOutput{
+				Session:     view,
+				Screen:      "(terminal closed; screen unavailable)",
+				ScreenHash:  sess.ScreenHash,
+				Alert:       alert,
+				HandoffNote: strings.TrimSpace(in.HandoffNote),
+				TaskStatus:  taskStatus,
+				Stopped:     stopped,
+			}, nil
+		}
 		return InspectOutput{}, err
 	}
 	hash := canonicalScreenHash(snap.Text)
-	_ = h.store.UpdateSessionState(ctx, sess.ID, sess.State, hash)
+	_ = h.store.UpdateSessionScreenHash(ctx, sess.ID, hash)
 
 	displayScreen := worker.TailLines(snap.Text, lines)
 	view := toSessionSummary(sess)
@@ -695,6 +793,7 @@ func (h *Hub) Inspect(ctx context.Context, in InspectInput) (InspectOutput, erro
 		ScreenHash:  hash,
 		Alert:       alert,
 		HandoffNote: strings.TrimSpace(in.HandoffNote),
+		TaskStatus:  taskStatus,
 		Stopped:     stopped,
 	}, nil
 }
@@ -723,6 +822,7 @@ type WatchOutput struct {
 type HookEvent struct {
 	SessionID string `json:"session_id,omitempty"`
 	NativeID  string `json:"native_id,omitempty"`
+	Manager   string `json:"manager,omitempty"`
 	State     string `json:"state"`
 	Detail    string `json:"detail,omitempty"`
 }
@@ -745,13 +845,30 @@ func (h *Hub) IngestHookEvent(ctx context.Context, ev HookEvent) (string, error)
 		if listErr != nil {
 			return "", listErr
 		}
+		mgrFilter := strings.TrimSpace(ev.Manager)
 		err = store.ErrNotFound
-		for _, candidate := range sessions {
-			if candidate.NativeID == nativeID {
+		var fallback *store.Session
+		for i := range sessions {
+			candidate := sessions[i]
+			if candidate.NativeID != nativeID {
+				continue
+			}
+			if mgrFilter != "" && candidate.ManagerKind != mgrFilter {
+				continue
+			}
+			if manager.State(candidate.State) != manager.StateExited {
 				sess = candidate
 				err = nil
 				break
 			}
+			if fallback == nil {
+				c := candidate
+				fallback = &c
+			}
+		}
+		if err != nil && fallback != nil {
+			sess = *fallback
+			err = nil
 		}
 	} else {
 		return "", errors.New("session_id or native_id is required")
@@ -851,6 +968,7 @@ func (h *Hub) buildWatchOutput(ctx context.Context, sig Signal) WatchOutput {
 	}
 	sess, adapter, err := h.resolveSession(ctx, sig.SessionID)
 	if err != nil {
+		out.Alert = worker.ExtractAlert(sig.State, "", sig.ExitCode, sig.Detail)
 		return out
 	}
 	out.AttachCmd = sess.AttachCmd
@@ -858,9 +976,42 @@ func (h *Hub) buildWatchOutput(ctx context.Context, sig Signal) WatchOutput {
 		hash := canonicalScreenHash(snap.Text)
 		out.ScreenHash = hash
 		_ = h.store.UpdateSessionState(ctx, sess.ID, string(sig.State), hash)
-		out.Alert = worker.ExtractAlert(sig.State, snap.Text, nil, sig.Detail)
+		out.Alert = worker.ExtractAlert(sig.State, snap.Text, sig.ExitCode, sig.Detail)
+	} else {
+		out.Alert = worker.ExtractAlert(sig.State, "", sig.ExitCode, sig.Detail)
 	}
 	return out
+}
+
+func normalizeCwd(raw string) (string, error) {
+	cwd := strings.TrimSpace(raw)
+	if cwd == "" {
+		return "", errors.New("cwd is required")
+	}
+	if cwd == "~" || strings.HasPrefix(cwd, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("expand ~ in cwd: %w", err)
+		}
+		if cwd == "~" {
+			cwd = home
+		} else {
+			cwd = filepath.Join(home, cwd[2:])
+		}
+	}
+	if !filepath.IsAbs(cwd) {
+		return "", fmt.Errorf("cwd %q must be an absolute directory path", raw)
+	}
+	return filepath.Clean(cwd), nil
+}
+
+func isHigherPriorityStartState(st manager.State) bool {
+	switch st {
+	case manager.StateNeedsApproval, manager.StateNeedsInput, manager.StateFailed, manager.StateExited:
+		return true
+	default:
+		return false
+	}
 }
 
 func canonicalScreenHash(text string) string {
@@ -946,14 +1097,17 @@ func toSessionSummary(s store.Session) SessionSummary {
 	}
 }
 
-func defaultAttachCmd(kind manager.Kind, nativeID string) string {
+func defaultAttachCmd(kind manager.Kind, endpoint, nativeID string) string {
 	switch kind {
 	case manager.KindHerdrCore:
 		return "hc attach " + nativeID
 	case manager.KindHerdr:
 		return "herdr pane focus " + nativeID
 	case manager.KindRex:
-		return "rex attach " + nativeID
+		if s := strings.TrimSpace(endpoint); s != "" {
+			return fmt.Sprintf("rex -S %s focus %s", s, nativeID)
+		}
+		return "rex focus " + nativeID
 	default:
 		return nativeID
 	}

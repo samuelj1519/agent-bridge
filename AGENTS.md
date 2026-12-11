@@ -14,7 +14,7 @@ Before editing, check the working directory, Git branch, uncommitted changes, an
 - `internal/manager` — unified `Adapter` contract and backend implementations (`herdr-core`, `herdr`, `rex`).
 - `internal/worker` — declarative worker profiles (`codex`, `grok`, `agy`) and screen/hook event extraction.
 - `internal/store` — single SQLite (WAL) store (`tasks`, `sessions`, `events`).
-- `internal/mcpserver` — concise Streamable HTTP MCP server (6 tools + Elicitation).
+- `internal/mcpserver` — concise stateless Streamable HTTP MCP server (6 tools).
 - `internal/hud` — lightweight local Web HUD and macOS notifications.
 
 ## Engineering guardrails (0→1 discipline)

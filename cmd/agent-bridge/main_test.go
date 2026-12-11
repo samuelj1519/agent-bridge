@@ -127,3 +127,36 @@ func TestRunWriteFailure(t *testing.T) {
 		t.Fatalf("run(failingWriter) error = %v; want %v", err, writeErr)
 	}
 }
+
+func TestSubcommandHelpAndLoopbackGuardAndHUDPrint(t *testing.T) {
+	for _, cmd := range []string{"daemon", "status", "start", "send", "approve", "inspect", "watch", "hud"} {
+		var out bytes.Buffer
+		if err := run(context.Background(), []string{cmd, "--help"}, &out); err != nil {
+			t.Fatalf("run(%s --help) error = %v; want nil", cmd, err)
+		}
+		if strings.TrimSpace(out.String()) == "" {
+			t.Fatalf("run(%s --help) printed empty usage", cmd)
+		}
+	}
+
+	// Non-loopback --listen must be rejected.
+	var daemonOut bytes.Buffer
+	if err := run(context.Background(), []string{"daemon", "--listen", "0.0.0.0:4792"}, &daemonOut); err == nil {
+		t.Fatal("expected daemon --listen 0.0.0.0:4792 to be rejected")
+	}
+
+	// hud --print-only prints tokenized URL.
+	tmp := t.TempDir()
+	tokPath := filepath.Join(tmp, "token")
+	if err := os.WriteFile(tokPath, []byte("abc123\n"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	t.Setenv("AGENT_BRIDGE_TOKEN", "")
+	var hudOut bytes.Buffer
+	if err := run(context.Background(), []string{"hud", "--print-only", "--token-file", tokPath}, &hudOut); err != nil {
+		t.Fatalf("run(hud --print-only) error = %v", err)
+	}
+	if !strings.Contains(hudOut.String(), "http://127.0.0.1:4792/#token=abc123") {
+		t.Fatalf("unexpected hud output: %q", hudOut.String())
+	}
+}

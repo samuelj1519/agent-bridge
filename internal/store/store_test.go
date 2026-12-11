@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -132,5 +133,74 @@ func TestSessionUpsertAndEventIdempotency(t *testing.T) {
 
 	if _, err := st.GetSession(ctx, "missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetSession(missing) err = %v; want ErrNotFound", err)
+	}
+}
+
+func TestReconcileMissingSessionsAndRecycledNativeID(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	if _, err := st.CreateTask(ctx, Task{ID: "task-old", Title: "Old", Goal: "Old", WorkspaceDir: "/repo"}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if _, err := st.UpsertSession(ctx, Session{
+		ID:              "sess-old",
+		TaskID:          "task-old",
+		ManagerKind:     "herdr",
+		ManagerEndpoint: "/tmp/herdr.sock",
+		NativeID:        "w1:p1",
+		WorkerKind:      "codex",
+		State:           "working",
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+
+	// Reconciling with empty live set marks the vanished session as exited.
+	if err := st.MarkMissingSessionsExited(ctx, "herdr", "/tmp/herdr.sock", map[string]bool{}, time.Now().UTC().Add(time.Second)); err != nil {
+		t.Fatalf("MarkMissingSessionsExited: %v", err)
+	}
+	exited, err := st.GetSession(ctx, "sess-old")
+	if err != nil || exited.State != "exited" {
+		t.Fatalf("after reconcile: %+v, err=%v; want exited", exited, err)
+	}
+
+	// After manager restart, a new unrelated terminal reuses native_id w1:p1 with no task_id.
+	// It must NOT hijack task-old!
+	reused, err := st.UpsertSession(ctx, Session{
+		ID:              "sess-new",
+		ManagerKind:     "herdr",
+		ManagerEndpoint: "/tmp/herdr.sock",
+		NativeID:        "w1:p1",
+		WorkerKind:      "generic",
+		State:           "working",
+	})
+	if err != nil {
+		t.Fatalf("UpsertSession(reused): %v", err)
+	}
+	if reused.TaskID != "" {
+		t.Fatalf("recycled native_id hijacked old task_id %q; want empty", reused.TaskID)
+	}
+
+	// Recovering a live session from OSC error ('failed') back to 'working' MUST preserve task_id & worker_kind.
+	if _, err := st.UpsertSession(ctx, Session{
+		ID:              "sess-live-err",
+		TaskID:          "task-old",
+		ManagerKind:     "herdr-core",
+		ManagerEndpoint: "/tmp/hc.sock",
+		NativeID:        "t9",
+		WorkerKind:      "codex",
+		State:           "failed",
+	}); err != nil {
+		t.Fatalf("UpsertSession(failed): %v", err)
+	}
+	recovered, err := st.UpsertSession(ctx, Session{
+		ID:              "sess-ignored",
+		ManagerKind:     "herdr-core",
+		ManagerEndpoint: "/tmp/hc.sock",
+		NativeID:        "t9",
+		State:           "working",
+	})
+	if err != nil || recovered.TaskID != "task-old" || recovered.WorkerKind != "codex" {
+		t.Fatalf("recovering from failed lost task/worker binding: %+v, err=%v", recovered, err)
 	}
 }

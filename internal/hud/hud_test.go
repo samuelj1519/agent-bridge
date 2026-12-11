@@ -56,7 +56,7 @@ func TestHUDRoutesSSEAndNotifier(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 
-	// 1. Root page serves embedded HTML.
+	// 1. Root page serves embedded HTML with clickjacking / CSP headers.
 	pageResp, err := http.Get(ts.URL + "/")
 	if err != nil {
 		t.Fatalf("GET /: %v", err)
@@ -64,6 +64,10 @@ func TestHUDRoutesSSEAndNotifier(t *testing.T) {
 	_ = pageResp.Body.Close()
 	if pageResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET / = %d; want 200", pageResp.StatusCode)
+	}
+	if pageResp.Header.Get("X-Frame-Options") != "DENY" || pageResp.Header.Get("Content-Security-Policy") == "" {
+		t.Fatalf("missing HUD security headers: XFO=%q CSP=%q",
+			pageResp.Header.Get("X-Frame-Options"), pageResp.Header.Get("Content-Security-Policy"))
 	}
 
 	// 2. /api/status requires Bearer token.
@@ -123,6 +127,24 @@ func TestHUDRoutesSSEAndNotifier(t *testing.T) {
 	}
 	if !foundUpdate {
 		t.Fatal("did not receive needs_approval SSE event")
+	}
+
+	if _, err := st.CreateTask(ctx, store.Task{ID: "t-hud", Title: "HUD Task", Goal: "Test", WorkspaceDir: "/tmp"}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	taskReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/task/status",
+		strings.NewReader(`{"task_id":"t-hud","status":"done"}`))
+	if err != nil {
+		t.Fatalf("NewRequest task/status: %v", err)
+	}
+	taskReq.Header.Set("Authorization", "Bearer hud-secret")
+	taskResp, err := http.DefaultClient.Do(taskReq)
+	if err != nil {
+		t.Fatalf("POST /api/task/status: %v", err)
+	}
+	_ = taskResp.Body.Close()
+	if taskResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/task/status = %d; want 200", taskResp.StatusCode)
 	}
 
 	deadline := time.Now().Add(1 * time.Second)

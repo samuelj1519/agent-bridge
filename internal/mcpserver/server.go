@@ -34,7 +34,8 @@ func NewMCPServer(hub *Hub, version string) *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "bridge_start",
 		Description: "Launch a worker agent (codex, grok, agy) in a local terminal manager for a task.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in StartInput) (*mcp.CallToolResult, StartOutput, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in StartInput) (*mcp.CallToolResult, StartOutput, error) {
+		in.UserAgent = resolveClientUserAgent(req, in.UserAgent)
 		out, err := hub.Start(ctx, in)
 		return nil, out, err
 	})
@@ -72,8 +73,9 @@ func NewMCPServer(hub *Hub, version string) *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "bridge_inspect",
-		Description: "Read cleaned recent screen output for a session, optionally save a task handoff_note or stop the worker.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in InspectInput) (*mcp.CallToolResult, InspectOutput, error) {
+		Description: "Read cleaned recent screen output for a session, optionally save a task handoff_note, update task_status, or stop the worker.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in InspectInput) (*mcp.CallToolResult, InspectOutput, error) {
+		in.UserAgent = resolveClientUserAgent(req, in.UserAgent)
 		out, err := hub.Inspect(ctx, in)
 		return nil, out, err
 	})
@@ -103,8 +105,8 @@ func Mount(mux *http.ServeMux, hub *Hub, version, bearerToken string) {
 	streamable := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return mcpServer
 	}, &mcp.StreamableHTTPOptions{
+		Stateless:       true,
 		StreamKeepAlive: 15 * time.Second,
-		SessionTimeout:  30 * time.Minute,
 	})
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -162,7 +164,24 @@ func isLoopbackHost(hostport string) bool {
 		host = h
 	}
 	host = strings.Trim(strings.ToLower(host), "[]")
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func resolveClientUserAgent(req *mcp.CallToolRequest, explicit string) string {
+	if s := strings.TrimSpace(explicit); s != "" {
+		return s
+	}
+	if req == nil {
+		return ""
+	}
+	if info := req.ClientInfo(); info != nil {
+		return strings.TrimSpace(info.Name)
+	}
+	return ""
 }
 
 func requireBearer(token string, next http.Handler) http.Handler {

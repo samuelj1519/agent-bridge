@@ -12,7 +12,7 @@ flowchart TB
     end
 
     subgraph Daemon["agent-bridge (单 Go 二进制: daemon + thin CLI)"]
-        MCP["Streamable HTTP MCP Server<br/>(official go-sdk, 6 tools + Elicitation)"]
+        MCP["Streamable HTTP MCP Server<br/>(official go-sdk, 6 tools, Stateless)"]
         CORE["Task / Session / Event 核心<br/>(单 SQLite WAL, 3 张表)"]
         EXT["语义清洗与事件提取器<br/>(ANSI 清洗 + Hook 回调 + screen_hash)"]
         ADP["ManagerAdapter 统一接口"]
@@ -21,7 +21,7 @@ flowchart TB
     subgraph Managers["下游管理器（真正托管终端与工作 Agent）"]
         HC["herdr-core 0.1.20<br/>(Unix Socket JSON-RPC 2.0)"]
         HD["herdr 0.9.5<br/>(Unix Socket Protocol 22)"]
-        RX["rex<br/>(Server API / CLI + OSC 7501)"]
+        RX["rex 1.0.1<br/>(Block CLI + OSC 7501)"]
     end
 
     DSH & CDX & AGY <-->|"HTTP /mcp"| MCP
@@ -36,39 +36,39 @@ flowchart TB
 | 决策项 | 选型 | 理由 |
 | :--- | :--- | :--- |
 | **开发语言** | **Go 1.27.4** | 单静态二进制、常驻内存 ~15–25 MB、goroutine/channel 天然契合多路 Socket 实时订阅、1 秒级编译、AI 编写与改错极省 Token |
-| **MCP SDK** | `github.com/modelcontextprotocol/go-sdk` | 官方 + Google 联合维护 Tier 1 SDK，原生支持 2026 无状态 Streamable HTTP (`Stateless: true`) 与 Elicitation，直接挂载标准库 `net/http` |
+| **MCP SDK** | `github.com/modelcontextprotocol/go-sdk` | 官方 + Google 联合维护 Tier 1 SDK，原生支持无状态 Streamable HTTP（`Stateless: true`，抗 Daemon 重启与长空闲断连），直接挂载标准库 `net/http` |
 | **本地持久化** | 单文件 SQLite（**WAL 模式**，`modernc.org/sqlite` 纯 Go 无 CGO） | 单库单事务消除一切跨文件 2PC / 崩溃恢复泥潭，支持并发读写，零 CGO 交叉编译负担 |
-| **本地 Web HUD** | Go `embed.FS` 内嵌极简 HTML + SSE | 零前端构建链、零 Node 依赖，与 Daemon 同进程分发 |
+| **本地 Web HUD** | Go `//go:embed index.html` 内嵌极简 HTML + SSE | 零前端构建链、零 Node 依赖，与 Daemon 同进程分发 |
 | **外部依赖策略** | 极简白名单（仅引入官方 MCP SDK、纯 Go SQLite 驱动及必要标准工具，引入前经用户确认） | 保持模块图干净可审计，但不再套用零依赖死锁 |
 
 ## 3. 代码模块布局
 
-- `cmd/agent-bridge`：单二进制入口，`signal.NotifyContext` 信号处理，分派 `daemon` 与同名薄 CLI 子命令（CLI 通过本地 HTTP/Unix Socket 调 Daemon）。
+- `cmd/agent-bridge`：单二进制入口，`signal.NotifyContext` 信号处理，分派 `daemon`、`hud` 与同名薄 CLI 子命令（CLI 通过本地回环 HTTP 调 Daemon）。
 - `internal/manager`：统一 `Adapter` 接口（[manager.go](../internal/manager/manager.go)）与三套后端实现：
   - `internal/manager/herdrcore`
   - `internal/manager/herdr`
   - `internal/manager/rex`
-- `internal/worker`：声明式 `WorkerProfile`（`codex`、`grok`、`agy`、`generic`）、ANSI 清洗、审批/失败屏幕提取与可选 `POST /hooks/event` 回调接收。
+- `internal/worker`：声明式 `WorkerProfile`（`codex`、`grok`、`agy`）、ANSI 清洗与审批/失败屏幕提取。
 - `internal/store`：单文件 `~/.agent-bridge/bridge.sqlite`（`PRAGMA journal_mode=WAL; busy_timeout=5000;`）。
-- `internal/mcpserver`：6 工具注册、精简输出格式化、`bridge_watch` 实时唤醒与 MCP Elicitation。
-- `internal/hud`：本地 Web HUD 页面、SSE 事件推送与 macOS 原生系统通知（`osascript` / `terminal-notifier`）。
+- `internal/mcpserver`：6 工具注册、精简输出格式化、`bridge_watch` 实时唤醒与可选 `POST /hooks/event` 回调接收。
+- `internal/hud`：本地 Web HUD 页面、SSE 事件推送与 macOS 原生系统通知（检测到 `terminal-notifier` 时支持点击打开 HUD，否则回退 `osascript`）。
 
 ## 4. 下游管理器真实协议映射（基于本机实测 Schema）
 
 所有后端实现同一套 8 方法 `manager.Adapter` 接口：
 
-| `manager.Adapter` 方法 | `herdr-core 0.1.20` (JSON-RPC 2.0) | `herdr 0.9.5` (Protocol 22) | `rex` (Server API / CLI) |
+| `manager.Adapter` 方法 | `herdr-core 0.1.20` (JSON-RPC 2.0) | `herdr 0.9.5` (Protocol 22) | `rex 1.0.1` (Block CLI + OSC 7501) |
 | :--- | :--- | :--- | :--- |
-| `Discover` | 默认 socket 探活 + `hello` + `server.status` | 默认 socket + `ping` (protocol 22) | 默认 socket + `rex ls --json` |
-| `ListSessions` | `terminal.list(all?)` | `agent.list` | `rex ls --json` |
-| `SpawnSession` | `terminal.run(argv, cwd, env, labels, name)` | `agent.start` / `pane.split` | `rex run` / `rex new` |
-| `SendInput` | `terminal.send(terminal, text, if?)` | `agent.prompt` | `rex send` |
-| `SendKeys` | `terminal.keys(terminal, keys)` | `agent.send_keys` | `rex send-key` |
-| `Interrupt` | `terminal.interrupt(terminal)` / `terminal.kill` | `agent.send_keys(["ctrl+c"])` | `rex send-key` (`C-c`) / kill |
-| `ReadScreen` | `terminal.read(terminal, lines)` | `agent.read` (+ `agent.explain`) | `rex capture` |
-| `Subscribe` | `events.subscribe(terminal?, labels?)` | `events.subscribe` (断线重连后全量刷新) | `rex events --json` (+ OSC 7501) |
+| `Discover` | 默认 socket 探活 + `hello` | 默认 socket + `ping` (protocol 22) | `rex --autostart=false whoami --json`（自动探测 `PATH` 与 `/Applications/Rex.app`） |
+| `ListSessions` | `terminal.list(all: true)` | `agent.list` | `rex ls --json` + `rex block ls -s <session> --json` + `block call process/program_status` |
+| `SpawnSession` | `terminal.run(argv, cwd, env, labels, name)` | `workspace.create` + `agent.start` | `rex run --json --focus=false -s <session> -c <cwd> --label <title> -- <cmd>` |
+| `SendInput` | `terminal.send(terminal, text)` | `agent.prompt` | `rex send -b <block> -- <text>` + `rex send-key -b <block> -- enter` |
+| `SendKeys` | `terminal.keys(terminal, keys)` | `agent.send_keys` | `rex send-key -b <block> -- <keys...>` |
+| `Interrupt` | `terminal.interrupt` / `terminal.kill` | `agent.send_keys(["ctrl+c"])` | `rex send-key -b <block> -- ctrl+c` / `rex block close -- <block>` |
+| `ReadScreen` | `terminal.read(terminal, lines)` | `agent.read(strip_ansi: true)` | `rex capture -b <block> --trim` |
+| `Subscribe` | `events.subscribe` | `events.subscribe`（启动与重连均全量对账） | 服务端 `rex events --json` + 按会话 `rex events -s <session> --json` |
 
-> **关键设计**：`herdr-core 0.1.20` 原生支持 `terminal.send` 的 `if` 前置条件，`herdr 0.9.5` 原生支持 `agent.explain`；Bridge 直接利用这些原生能力，绝不再通过 `terminal.run` 拉起自研 `node-worker` 包装进程。
+> **关键设计**：Bridge 直接复用下游管理器原生进程与终端管理能力，绝不再通过包装命令在管理器内部自建 `node-worker` 进程；跨后端统一使用 25 行规范化 `screen_hash` 与单会话串行锁防止审批误点。
 
 ## 5. 单文件 SQLite WAL 数据模型（3 张表）
 
@@ -116,8 +116,8 @@ CREATE TABLE IF NOT EXISTS events (
 
 ## 6. 最小必要安全护栏（只保留 3 条，其余全部砍掉）
 
-1. **本地回环鉴权**：Daemon 仅监听 `127.0.0.1`（或 `0600` Unix Socket），要求本地随机生成的 Bearer Token（存于 `~/.agent-bridge/token`，`0600`），并校验 `Host`/`Origin` 防 DNS Rebinding。
-2. **审批屏幕指纹防误点（`screen_hash`）**：`bridge_approve` 注入按键前重新读取屏幕并比对 `HashScreen(text)`（以及 `herdr-core` 原生 `if` 前置条件）；画面变化即拒绝写入并返回最新屏幕。
+1. **本地回环鉴权**：Daemon 强制仅允许绑定回环地址（`127.0.0.1` / `localhost` / `[::1]`），要求本地随机生成的 Bearer Token（存于 `~/.agent-bridge/token`，`0600`），并校验 `Host`/`Origin` 与 CSRF 防 DNS Rebinding。
+2. **审批屏幕指纹防误点（`screen_hash`）**：`bridge_approve` 注入按键前在单会话锁内重新读取并比对 25 行规范 `HashScreen(text)`；画面变化或无法高置信度匹配菜单即拒绝写入并返回最新屏幕与原生 `attach_cmd`。
 3. **简单幂等防连点**：`events.idempotency_key` 唯一索引防止客户端重试造成同一条指令重复发送。
 
 ## 7. 明确的非目标（防止复杂度反弹）

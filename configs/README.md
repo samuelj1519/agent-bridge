@@ -47,3 +47,13 @@ bearer_token_env_var = "AGENT_BRIDGE_TOKEN"
 ## 4. 配套通用引导 Skill（可选）
 
 可将 [skills/agent-bridge/SKILL.md](../skills/agent-bridge/SKILL.md) 链接或安装到任意用户 Agent 的 skills 目录，引导模型以最省 Token 的方式使用 6 个 MCP 工具。
+
+## 5. 一键打开本地 Web HUD 与 macOS 开机常驻（可选）
+
+- 免复制令牌直接打开 Web HUD：
+
+```sh
+agent-bridge hud
+```
+
+- 如需在 macOS 登录时自动常驻运行 Daemon，可参考 [com.agent-bridge.daemon.plist](com.agent-bridge.daemon.plist)，将其中二进制路径替换为你本机安装位置后复制到 `~/Library/LaunchAgents/` 并用 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.agent-bridge.daemon.plist` 加载。

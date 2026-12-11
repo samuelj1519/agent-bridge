@@ -25,6 +25,9 @@ func Mount(mux *http.ServeMux, hub *mcpserver.Hub, bearerToken string) {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
 		_, _ = w.Write(indexHTML)
 	})
 
@@ -80,6 +83,23 @@ func Mount(mux *http.ServeMux, hub *mcpserver.Hub, bearerToken string) {
 		}
 		out, err := hub.Approve(r.Context(), in)
 		writeJSON(w, out, err)
+	})))
+
+	mux.Handle("/api/task/status", auth(bearerToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var in struct {
+			TaskID string `json:"task_id"`
+			Status string `json:"status"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&in); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		err := hub.SetTaskStatus(r.Context(), in.TaskID, in.Status)
+		writeJSON(w, map[string]any{"ok": err == nil, "task_id": in.TaskID, "status": in.Status}, err)
 	})))
 
 	mux.Handle("/api/events", auth(bearerToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

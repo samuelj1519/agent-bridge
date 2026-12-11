@@ -117,6 +117,8 @@ func (a *Adapter) SpawnSession(ctx context.Context, ep manager.Endpoint, req man
 	}
 	var startRaw json.RawMessage
 	if err := a.call(ctx, ep.Address, "agent.start", startParams, &startRaw); err != nil {
+		// Best-effort cleanup of the newly created pane if agent.start fails.
+		_ = a.call(ctx, ep.Address, "pane.close", map[string]any{"pane_id": paneID}, nil)
 		return manager.Session{}, err
 	}
 
@@ -458,6 +460,7 @@ func decodeSubEvent(endpoint string, env subEnvelope) (manager.Event, bool) {
 			NativeID:  data.PaneID,
 			Kind:      manager.EventSessionExited,
 			State:     st,
+			ExitCode:  data.ExitCode,
 			Detail:    env.Event,
 			Timestamp: now,
 		}, true

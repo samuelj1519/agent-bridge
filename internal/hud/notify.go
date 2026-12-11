@@ -28,6 +28,7 @@ func StartNotifier(ctx context.Context, hub *mcpserver.Hub, send NotifyFunc) {
 		var (
 			mu       sync.Mutex
 			lastSent = make(map[string]time.Time)
+			sem      = make(chan struct{}, 2)
 		)
 		for {
 			select {
@@ -47,10 +48,15 @@ func StartNotifier(ctx context.Context, hub *mcpserver.Hub, send NotifyFunc) {
 				}
 				lastSent[key] = time.Now()
 				mu.Unlock()
-				// Dispatch asynchronously so osascript latency never blocks signal consumption.
-				go func(sub, msg string) {
-					_ = send(ctx, "Agent Bridge", sub, msg)
-				}(subtitle, body)
+				// Dispatch asynchronously with bounded concurrency so osascript latency never blocks signal consumption.
+				select {
+				case sem <- struct{}{}:
+					go func(sub, msg string) {
+						defer func() { <-sem }()
+						_ = send(ctx, "Agent Bridge", sub, msg)
+					}(subtitle, body)
+				default:
+				}
 			}
 		}
 	}()
@@ -83,22 +89,47 @@ const appleScriptNotify = `on run argv
 display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)
 end run`
 
-// DefaultNotify fires a native macOS notification via osascript argv passing (injection-safe);
-// no-op on non-macOS systems.
+// DefaultNotify fires a native macOS notification (using terminal-notifier with click-to-open HUD
+// when available and safe, falling back to injection-safe osascript argv passing); no-op on non-macOS systems.
 func DefaultNotify(ctx context.Context, title, subtitle, message string) error {
+	return NotifyWithURL(ctx, "http://127.0.0.1:4792/", title, subtitle, message)
+}
+
+// NotifyWithURL fires a native macOS notification whose click action opens hudURL when terminal-notifier is installed.
+func NotifyWithURL(ctx context.Context, hudURL, title, subtitle, message string) error {
 	if runtime.GOOS != "darwin" {
 		return nil
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	cleanTitle := sanitizeNotificationText(title)
+	cleanSubtitle := sanitizeNotificationText(subtitle)
+	cleanMsg := sanitizeNotificationText(message)
+	// terminal-notifier parses argv with NSUserDefaults, where leading '-' values are misread as flags.
+	if tn, err := exec.LookPath("terminal-notifier"); err == nil &&
+		!strings.HasPrefix(cleanTitle, "-") &&
+		!strings.HasPrefix(cleanSubtitle, "-") &&
+		!strings.HasPrefix(cleanMsg, "-") {
+		args := []string{
+			"-title", cleanTitle,
+			"-subtitle", cleanSubtitle,
+			"-message", cleanMsg,
+		}
+		if strings.TrimSpace(hudURL) != "" {
+			args = append(args, "-open", strings.TrimSpace(hudURL))
+		}
+		if err := exec.CommandContext(callCtx, tn, args...).Run(); err == nil {
+			return nil
+		}
+	}
 	return exec.CommandContext(
 		callCtx,
 		"osascript",
 		"-e", appleScriptNotify,
 		"--",
-		sanitizeNotificationText(message),
-		sanitizeNotificationText(title),
-		sanitizeNotificationText(subtitle),
+		cleanMsg,
+		cleanTitle,
+		cleanSubtitle,
 	).Run()
 }
 

@@ -132,6 +132,9 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
+	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		_ = os.Chmod(path, 0o600)
+	}
 	return &Store{db: db}, nil
 }
 
@@ -261,8 +264,16 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) (Session, error
 			worker_kind, title, cwd, state, screen_hash, attach_cmd, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(manager_kind, manager_endpoint, native_id) DO UPDATE SET
-			task_id     = COALESCE(excluded.task_id, sessions.task_id),
-			worker_kind = CASE WHEN excluded.worker_kind != 'generic' THEN excluded.worker_kind ELSE sessions.worker_kind END,
+			task_id     = CASE
+				WHEN excluded.task_id IS NOT NULL THEN excluded.task_id
+				WHEN sessions.state = 'exited' AND excluded.state NOT IN ('exited', 'failed') THEN NULL
+				ELSE sessions.task_id
+			END,
+			worker_kind = CASE
+				WHEN excluded.worker_kind != 'generic' THEN excluded.worker_kind
+				WHEN sessions.state = 'exited' AND excluded.state NOT IN ('exited', 'failed') THEN excluded.worker_kind
+				ELSE sessions.worker_kind
+			END,
 			title       = CASE WHEN excluded.title != '' THEN excluded.title ELSE sessions.title END,
 			cwd         = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE sessions.cwd END,
 			state       = excluded.state,
@@ -356,6 +367,25 @@ func (s *Store) UpdateSessionState(ctx context.Context, id, state, screenHash st
 	return nil
 }
 
+// UpdateSessionScreenHash updates only the cached screen_hash without touching state.
+func (s *Store) UpdateSessionScreenHash(ctx context.Context, id, screenHash string) error {
+	if screenHash == "" {
+		return nil
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET screen_hash = ? WHERE id = ?`, screenHash, id)
+	if err != nil {
+		return fmt.Errorf("update session screen hash: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("session screen hash rows affected: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // AppendEvent inserts an event. If ev.IdempotencyKey is non-empty and already exists,
 // it returns the existing event and duplicate=true without inserting a second row.
 func (s *Store) AppendEvent(ctx context.Context, ev Event) (Event, bool, error) {
@@ -411,6 +441,58 @@ func (s *Store) DeleteEvent(ctx context.Context, seq int64) error {
 func (s *Store) DeleteTask(ctx context.Context, id string) error {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("delete task %s: %w", id, err)
+	}
+	return nil
+}
+
+// MarkMissingSessionsExited reconciles non-terminal sessions on (managerKind, endpoint)
+// that were last updated strictly before snapshotAt and are no longer reported by the backend.
+func (s *Store) MarkMissingSessionsExited(ctx context.Context, managerKind, endpoint string, liveNativeIDs map[string]bool, snapshotAt time.Time) error {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, native_id
+		FROM sessions
+		WHERE manager_kind = ? AND manager_endpoint = ? AND state NOT IN ('exited', 'failed') AND updated_at < ?`,
+		managerKind, endpoint, snapshotAt.UTC().UnixMilli())
+	if err != nil {
+		return fmt.Errorf("query live sessions for reconcile: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var staleIDs []string
+	for rows.Next() {
+		var id, nativeID string
+		if err := rows.Scan(&id, &nativeID); err != nil {
+			return fmt.Errorf("scan reconcile session: %w", err)
+		}
+		if !liveNativeIDs[nativeID] {
+			staleIDs = append(staleIDs, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate reconcile sessions: %w", err)
+	}
+	now := time.Now().UTC().UnixMilli()
+	for _, id := range staleIDs {
+		if _, err := s.db.ExecContext(ctx, `UPDATE sessions SET state = 'exited', updated_at = ? WHERE id = ?`, now, id); err != nil {
+			return fmt.Errorf("mark stale session %s exited: %w", id, err)
+		}
+	}
+	return nil
+}
+
+// PruneOldRecords deletes events older than cutoff and orphaned terminal sessions older than cutoff.
+func (s *Store) PruneOldRecords(ctx context.Context, cutoff time.Time) error {
+	ms := cutoff.UTC().UnixMilli()
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE created_at < ?`, ms); err != nil {
+		return fmt.Errorf("prune old events: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		DELETE FROM sessions
+		WHERE task_id IS NULL
+		  AND state IN ('exited', 'failed')
+		  AND updated_at < ?
+		  AND id NOT IN (SELECT DISTINCT session_id FROM events WHERE session_id IS NOT NULL)`, ms); err != nil {
+		return fmt.Errorf("prune old sessions: %w", err)
 	}
 	return nil
 }

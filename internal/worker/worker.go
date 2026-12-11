@@ -27,13 +27,16 @@ type Profile struct {
 
 // LaunchCommand builds the argv used by a manager to launch this worker interactively.
 func (p Profile) LaunchCommand(prompt string) []string {
-	argv := make([]string, 0, 1+len(p.BaseArgs)+2)
+	argv := make([]string, 0, 1+len(p.BaseArgs)+3)
 	argv = append(argv, p.Binary)
 	argv = append(argv, p.BaseArgs...)
 	if trimmed := strings.TrimSpace(prompt); trimmed != "" {
 		if p.PromptFlag != "" {
 			argv = append(argv, p.PromptFlag, trimmed)
 		} else {
+			if strings.HasPrefix(trimmed, "-") {
+				argv = append(argv, "--")
+			}
 			argv = append(argv, trimmed)
 		}
 	}
@@ -47,18 +50,27 @@ func (p Profile) ApprovalKeys(decision string) ([]string, bool) {
 }
 
 var (
-	numberedOptionPattern = regexp.MustCompile(`^\s*(?:[›>]\s*)?([1-9])\.\s+(.+)$`)
-	wordEscPattern        = regexp.MustCompile(`\besc\b`)
+	numberedOptionPattern = regexp.MustCompile(`^\s*(?:[›>❯▸→]\s*)?([1-9])\.\s+(.+)$`)
+	escHintPattern        = regexp.MustCompile(`(?i)(?:^|[\s·•|(\[])esc(?:\s+(?:back|cancel|skip|quit|deny|reject|close|to\s+cancel)|[·•)\]]|$)|\bpress\s+esc\b`)
 	wordNoPattern         = regexp.MustCompile(`\b(?:no|deny|reject|cancel|back|quit|abort|skip)\b`)
 	wordAllowOncePattern  = regexp.MustCompile(`\b(?:yes|allow|approve|trust|proceed|confirm|continue|accept)\b`)
 	wordSessionPattern    = regexp.MustCompile(`\b(?:always|session|trust all|don't ask|forever)\b`)
-	ynPromptPattern       = regexp.MustCompile(`(?i)(\[y/n\]|\(y/n\)|yes/no|\byes,\s*proceed\b.*\by\b)`)
+	ynPromptPattern       = regexp.MustCompile(`(?i)(\[y/n\]|\(y/n\)|\[y/a/n\]|\(y/a/n\)|yes/no|\byes,\s*proceed\b.*\by\b)`)
 )
 
 type menuOption struct {
 	num         string
 	label       string
 	highlighted bool
+}
+
+func isHighlightedPrefix(trimmed string) bool {
+	for _, prefix := range []string{"›", ">", "❯", "▸", "→"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // parseBottomMenuOptions extracts only the last contiguous numbered menu block
@@ -76,7 +88,7 @@ func parseBottomMenuOptions(screen string) []menuOption {
 			current = append(current, menuOption{
 				num:         m[1],
 				label:       strings.TrimSpace(m[2]),
-				highlighted: strings.HasPrefix(trimmed, "›") || strings.HasPrefix(trimmed, ">"),
+				highlighted: isHighlightedPrefix(trimmed),
 			})
 			continue
 		}
@@ -101,14 +113,16 @@ func ResolveApprovalKeys(_ Profile, decision, screen string) ([]string, bool) {
 	if opts := parseBottomMenuOptions(screen); len(opts) > 0 {
 		return resolveMenuKeys(norm, opts, screen)
 	}
-	if !ynPromptPattern.MatchString(screen) {
+	tail := TailLines(screen, 6)
+	if !ynPromptPattern.MatchString(tail) {
 		return nil, false
 	}
+	lowerTail := strings.ToLower(tail)
 	switch norm {
 	case "approve_once", "allow", "yes":
 		return []string{"y", "enter"}, true
 	case "approve_session", "allow_session", "always":
-		if strings.Contains(strings.ToLower(screen), "always") || strings.Contains(strings.ToLower(screen), "[y/a/n]") {
+		if strings.Contains(lowerTail, "always") || strings.Contains(lowerTail, "[y/a/n]") || strings.Contains(lowerTail, "(y/a/n)") {
 			return []string{"a", "enter"}, true
 		}
 		return nil, false
@@ -153,7 +167,7 @@ func resolveMenuKeys(norm string, opts []menuOption, screen string) ([]string, b
 		return nil, false
 
 	case "deny", "reject", "no":
-		if wordEscPattern.MatchString(tail) {
+		if escHintPattern.MatchString(tail) {
 			return []string{"esc"}, true
 		}
 		for _, opt := range opts {
@@ -241,6 +255,7 @@ func CleanScreen(raw string, maxLines int) string {
 	cleaned := make([]string, 0, len(rawLines))
 	prevBlank := false
 	for _, line := range rawLines {
+		line = strings.TrimRight(line, "\r")
 		if idx := strings.LastIndexByte(line, '\r'); idx >= 0 {
 			line = line[idx+1:]
 		}

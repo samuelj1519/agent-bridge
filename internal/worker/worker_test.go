@@ -17,6 +17,9 @@ func TestLookupAndLaunchCommand(t *testing.T) {
 	if got := strings.Join(codex.LaunchCommand("fix bug"), " "); got != "codex fix bug" {
 		t.Fatalf("codex LaunchCommand = %q", got)
 	}
+	if got := codex.LaunchCommand("- review auth\n- add tests"); !slices.Equal(got, []string{"codex", "--", "- review auth\n- add tests"}) {
+		t.Fatalf("codex leading-dash LaunchCommand = %v", got)
+	}
 
 	grok, err := Lookup("grok")
 	if err != nil {
@@ -80,6 +83,24 @@ func TestResolveApprovalKeys(t *testing.T) {
 	if keys, ok := ResolveApprovalKeys(codex, "approve_once", "Press F12 to confirm deployment"); ok {
 		t.Fatalf("unrecognized screen should fail closed, got %v", keys)
 	}
+
+	// Regression: [y/a/n] must support approve_session, and U+276F cursor + ./esc-check.sh path must map cleanly.
+	yanScreen := "Allow bash tool for this session? [y/a/n]"
+	if keys, ok := ResolveApprovalKeys(codex, "approve_session", yanScreen); !ok || !slices.Equal(keys, []string{"a", "enter"}) {
+		t.Fatalf("[y/a/n] approve_session = %v, %v; want [a enter], true", keys, ok)
+	}
+	heavyArrowScreen := "Run ./esc-check.sh?\n❯ 1. Allow once\n  2. Deny\n  file: ./esc-check.sh"
+	if keys, ok := ResolveApprovalKeys(codex, "approve_once", heavyArrowScreen); !ok || !slices.Equal(keys, []string{"enter"}) {
+		t.Fatalf("U+276F approve_once = %v, %v; want [enter], true", keys, ok)
+	}
+	if keys, ok := ResolveApprovalKeys(codex, "deny", heavyArrowScreen); !ok || !slices.Equal(keys, []string{"2", "enter"}) {
+		t.Fatalf("deny with ./esc-check.sh = %v, %v; want [2 enter], true", keys, ok)
+	}
+	// Earlier [y/n] buried above the bottom 6 lines must not trigger blind y/n.
+	buriedYN := "old log [y/n]\nline 2\nline 3\nline 4\nline 5\nline 6\nPress F12 to continue"
+	if keys, ok := ResolveApprovalKeys(codex, "approve_once", buriedYN); ok {
+		t.Fatalf("buried [y/n] should fail closed, got %v", keys)
+	}
 }
 
 func TestCleanScreen(t *testing.T) {
@@ -95,6 +116,10 @@ func TestCleanScreen(t *testing.T) {
 	trimmed := CleanScreen("l1\nl2\nl3\nl4", 2)
 	if trimmed != "l3\nl4" {
 		t.Fatalf("CleanScreen(maxLines=2) = %q; want l3\\nl4", trimmed)
+	}
+	// Regression: trailing standalone \r without \n must not wipe the prompt line.
+	if got := CleanScreen("Allow running tests? [y/n]\r", 5); got != "Allow running tests? [y/n]" {
+		t.Fatalf("CleanScreen(trailing CR) = %q; want prompt preserved", got)
 	}
 }
 

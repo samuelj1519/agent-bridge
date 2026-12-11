@@ -41,8 +41,9 @@ Commands:
   start     Start a worker agent session via a local manager
   send      Send a follow-up prompt to a running worker session
   approve   Respond to a pending approval prompt (guarded by screen hash)
-  inspect   Inspect cleaned recent output for a session (or save handoff / stop)
+  inspect   Inspect cleaned recent output for a session (or save handoff / stop / archive task)
   watch     Wait for real-time state, approval, or failure events
+  hud       Open the local Web HUD in your browser with the local token pre-filled
 
 Flags:
   -h, --help      Show this help message
@@ -75,6 +76,8 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	switch args[0] {
 	case "daemon":
 		return runDaemon(ctx, args[1:], stdout)
+	case "hud":
+		return runOpenHUD(ctx, args[1:], stdout)
 	case "status", "start", "send", "approve", "inspect", "watch":
 		return runClientTool(ctx, args[0], args[1:], stdout)
 	default:
@@ -90,7 +93,7 @@ func runDaemon(ctx context.Context, args []string, stdout io.Writer) error {
 	defaultDir := filepath.Join(home, ".agent-bridge")
 
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs.SetOutput(stdout)
 	listenAddr := fs.String("listen", "127.0.0.1:4792", "loopback HTTP address")
 	dbPath := fs.String("db", filepath.Join(defaultDir, "bridge.sqlite"), "SQLite WAL database path")
 	tokenPath := fs.String("token-file", filepath.Join(defaultDir, "token"), "path to 0600 bearer token file")
@@ -98,7 +101,16 @@ func runDaemon(ctx context.Context, args []string, stdout io.Writer) error {
 	herdrSocket := fs.String("herdr-socket", "", "optional explicit herdr TUI Unix socket path")
 	noNotify := fs.Bool("no-notify", false, "disable native OS alert notifications")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return fmt.Errorf("parse daemon flags: %w", err)
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if !isLoopbackListenAddr(*listenAddr) {
+		return fmt.Errorf("refusing non-loopback listen address %q (use 127.0.0.1, localhost, or [::1])", *listenAddr)
 	}
 
 	token, err := loadOrCreateToken(*tokenPath)
@@ -112,20 +124,23 @@ func runDaemon(ctx context.Context, args []string, stdout io.Writer) error {
 	defer func() { _ = st.Close() }()
 
 	hcAdapter := &herdrcore.Adapter{}
-	if strings.TrimSpace(*hcSocket) != "" {
-		hcAdapter.SocketPaths = []string{strings.TrimSpace(*hcSocket)}
+	if sock := strings.TrimSpace(*hcSocket); sock != "" {
+		hcAdapter.SocketPaths = []string{sock}
+		if eps, dErr := hcAdapter.Discover(ctx); dErr != nil || len(eps) == 0 {
+			_, _ = fmt.Fprintf(stdout, "warning: explicit --hc-socket %q is not reachable yet (will retry)\n", sock)
+		}
 	}
 	herdrAdapter := &herdr.Adapter{}
-	if strings.TrimSpace(*herdrSocket) != "" {
-		herdrAdapter.SocketPaths = []string{strings.TrimSpace(*herdrSocket)}
+	if sock := strings.TrimSpace(*herdrSocket); sock != "" {
+		herdrAdapter.SocketPaths = []string{sock}
+		if eps, dErr := herdrAdapter.Discover(ctx); dErr != nil || len(eps) == 0 {
+			_, _ = fmt.Fprintf(stdout, "warning: explicit --herdr-socket %q is not reachable yet (will retry)\n", sock)
+		}
 	}
 	rexAdapter := &rex.Adapter{}
 
 	hub := mcpserver.NewHub(st, hcAdapter, herdrAdapter, rexAdapter)
 	subscribed := hub.StartSubscriptions(ctx)
-	if !*noNotify {
-		hud.StartNotifier(ctx, hub, nil)
-	}
 
 	mux := http.NewServeMux()
 	mcpserver.Mount(mux, hub, buildVersion(), token)
@@ -134,6 +149,7 @@ func runDaemon(ctx context.Context, args []string, stdout io.Writer) error {
 	srv := &http.Server{
 		Addr:              *listenAddr,
 		Handler:           mcpserver.LocalhostGuard(mux),
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -141,6 +157,12 @@ func runDaemon(ctx context.Context, args []string, stdout io.Writer) error {
 	ln, err := lc.Listen(ctx, "tcp", *listenAddr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", *listenAddr, err)
+	}
+	hudBaseURL := "http://" + ln.Addr().String() + "/"
+	if !*noNotify {
+		hud.StartNotifier(ctx, hub, func(notifyCtx context.Context, title, subtitle, message string) error {
+			return hud.NotifyWithURL(notifyCtx, hudBaseURL, title, subtitle, message)
+		})
 	}
 	_, _ = fmt.Fprintf(stdout, "agent-bridge daemon listening on http://%s/mcp\n", ln.Addr().String())
 	_, _ = fmt.Fprintf(stdout, "web HUD: http://%s/\n", ln.Addr().String())
@@ -190,6 +212,19 @@ func loadOrCreateToken(path string) (string, error) {
 		return "", fmt.Errorf("chmod token file: %w", err)
 	}
 	return token, nil
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func buildVersion() string {

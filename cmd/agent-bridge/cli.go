@@ -9,15 +9,21 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const defaultMCPURL = "http://127.0.0.1:4792/mcp"
+const (
+	defaultMCPURL = "http://127.0.0.1:4792/mcp"
+	defaultHUDURL = "http://127.0.0.1:4792/"
+)
 
 type clientFlags struct {
 	url       string
@@ -41,16 +47,28 @@ func runClientTool(ctx context.Context, cmd string, args []string, stdout io.Wri
 		cfg      clientFlags
 	)
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs.SetOutput(stdout)
 	if err := bindClientFlags(fs, &cfg); err != nil {
 		return err
+	}
+	parseFlags := func() (bool, error) {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return true, nil
+			}
+			return false, err
+		}
+		if fs.NArg() > 0 {
+			return false, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+		}
+		return false, nil
 	}
 
 	switch cmd {
 	case "status":
 		taskID := fs.String("task", "", "filter by task ID")
 		onlyAlerts := fs.Bool("alerts", false, "show only sessions needing attention")
-		if err := fs.Parse(args); err != nil {
+		if help, err := parseFlags(); err != nil || help {
 			return err
 		}
 		toolName = "bridge_status"
@@ -69,7 +87,7 @@ func runClientTool(ctx context.Context, cmd string, args []string, stdout io.Wri
 		taskID := fs.String("task", "", "optional existing task ID")
 		title := fs.String("title", "", "optional task/session title")
 		mgr := fs.String("manager", "", "optional manager kind")
-		if err := fs.Parse(args); err != nil {
+		if help, err := parseFlags(); err != nil || help {
 			return err
 		}
 		dir := strings.TrimSpace(*cwd)
@@ -101,7 +119,7 @@ func runClientTool(ctx context.Context, cmd string, args []string, stdout io.Wri
 		sessionID := fs.String("session", "", "target Bridge session ID")
 		text := fs.String("text", "", "instruction or reply text")
 		idemKey := fs.String("key", "", "optional idempotency key")
-		if err := fs.Parse(args); err != nil {
+		if help, err := parseFlags(); err != nil || help {
 			return err
 		}
 		toolName = "bridge_send"
@@ -118,7 +136,7 @@ func runClientTool(ctx context.Context, cmd string, args []string, stdout io.Wri
 		decision := fs.String("decision", "", "approve_once, approve_session, deny, or custom_keys")
 		hash := fs.String("hash", "", "expected screen_hash")
 		keysCSV := fs.String("keys", "", "comma-separated keys when decision is custom_keys")
-		if err := fs.Parse(args); err != nil {
+		if help, err := parseFlags(); err != nil || help {
 			return err
 		}
 		toolName = "bridge_approve"
@@ -142,9 +160,10 @@ func runClientTool(ctx context.Context, cmd string, args []string, stdout io.Wri
 		sessionID := fs.String("session", "", "target Bridge session ID")
 		lines := fs.Int("lines", 40, "cleaned tail lines")
 		handoff := fs.String("handoff", "", "optional task handoff note")
+		taskStatus := fs.String("task-status", "", "optional task status update (active, paused, done)")
 		stop := fs.Bool("stop", false, "interrupt running session")
 		force := fs.Bool("force", false, "force-kill when --stop is set")
-		if err := fs.Parse(args); err != nil {
+		if help, err := parseFlags(); err != nil || help {
 			return err
 		}
 		toolName = "bridge_inspect"
@@ -155,6 +174,9 @@ func runClientTool(ctx context.Context, cmd string, args []string, stdout io.Wri
 		if *handoff != "" {
 			toolArgs["handoff_note"] = *handoff
 			toolArgs["user_agent"] = "cli"
+		}
+		if strings.TrimSpace(*taskStatus) != "" {
+			toolArgs["task_status"] = strings.TrimSpace(*taskStatus)
 		}
 		if *stop {
 			toolArgs["stop"] = true
@@ -167,7 +189,7 @@ func runClientTool(ctx context.Context, cmd string, args []string, stdout io.Wri
 		sessionID := fs.String("session", "", "optional Bridge session ID")
 		taskID := fs.String("task", "", "optional task ID")
 		timeoutSec := fs.Int("timeout", 30, "wait timeout in seconds (max 120)")
-		if err := fs.Parse(args); err != nil {
+		if help, err := parseFlags(); err != nil || help {
 			return err
 		}
 		toolName = "bridge_watch"
@@ -186,6 +208,42 @@ func runClientTool(ctx context.Context, cmd string, args []string, stdout io.Wri
 	}
 
 	return callDaemonMCP(ctx, cfg, toolName, toolArgs, stdout)
+}
+
+func runOpenHUD(ctx context.Context, args []string, stdout io.Writer) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("resolve home directory: %w", err)
+	}
+	fs := flag.NewFlagSet("hud", flag.ContinueOnError)
+	fs.SetOutput(stdout)
+	hudURL := fs.String("url", defaultHUDURL, "local Web HUD URL")
+	tokenFile := fs.String("token-file", filepath.Join(home, ".agent-bridge", "token"), "path to bearer token file")
+	printOnly := fs.Bool("print-only", false, "print the tokenized HUD URL instead of opening a browser")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	token, err := readToken(*tokenFile)
+	if err != nil {
+		return err
+	}
+	base := strings.TrimRight(strings.TrimSpace(*hudURL), "#")
+	fullURL := base + "#token=" + url.QueryEscape(token)
+	if *printOnly || runtime.GOOS != "darwin" {
+		_, err := fmt.Fprintln(stdout, fullURL)
+		return err
+	}
+	if err := exec.CommandContext(ctx, "open", fullURL).Run(); err != nil {
+		return fmt.Errorf("open Web HUD: %w", err)
+	}
+	_, err = fmt.Fprintf(stdout, "opened Web HUD at %s\n", base)
+	return err
 }
 
 func callDaemonMCP(ctx context.Context, cfg clientFlags, toolName string, args map[string]any, stdout io.Writer) error {

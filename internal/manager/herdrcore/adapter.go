@@ -467,6 +467,10 @@ func eventFromTerminal(endpoint string, t hcTerminal) manager.Event {
 		NativeID:  sess.NativeID,
 		Kind:      evKind,
 		State:     sess.State,
+		Title:     sess.Title,
+		Worker:    sess.Worker,
+		Cwd:       sess.Cwd,
+		ExitCode:  t.ExitCode,
 		Detail:    detail,
 		Timestamp: time.Now().UTC(),
 	}
@@ -611,12 +615,16 @@ func (a *Adapter) decodeNotification(endpoint string, params json.RawMessage) []
 		if fin.Reason != nil {
 			detail = *fin.Reason
 		}
+		if detail == "" && fin.ExitCode != nil && *fin.ExitCode != 0 {
+			detail = fmt.Sprintf("exit code %d", *fin.ExitCode)
+		}
 		return []manager.Event{{
 			Manager:   manager.KindHerdrCore,
 			Endpoint:  endpoint,
 			NativeID:  envelope.Terminal,
 			Kind:      manager.EventSessionExited,
 			State:     mapTerminalState(t),
+			ExitCode:  fin.ExitCode,
 			Detail:    detail,
 			Timestamp: now,
 		}}

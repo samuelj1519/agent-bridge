@@ -105,6 +105,10 @@ type Event struct {
 	NativeID  string
 	Kind      EventKind
 	State     State
+	Title     string
+	Worker    string
+	Cwd       string
+	ExitCode  *int
 	Detail    string
 	Timestamp time.Time
 }
