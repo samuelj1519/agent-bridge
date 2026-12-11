@@ -91,9 +91,12 @@ type SpawnRequest struct {
 	Labels  map[string]string
 }
 
-// ScreenSnapshot holds cleaned terminal text and its deterministic content hash.
+// ScreenSnapshot holds cleaned terminal text, optional sanitized SGR ANSI text,
+// and its deterministic content hash.
 type ScreenSnapshot struct {
 	Text       string
+	ANSIText   string
+	ANSI       bool
 	ScreenHash string
 	CapturedAt time.Time
 }
@@ -124,6 +127,11 @@ type Adapter interface {
 	Interrupt(ctx context.Context, sess Session, force bool) error
 	ReadScreen(ctx context.Context, sess Session, lines int) (ScreenSnapshot, error)
 	Subscribe(ctx context.Context, ep Endpoint, onEvent func(Event)) error
+}
+
+// ANSIReader is optionally implemented by adapters that can capture line-oriented SGR ANSI sequences.
+type ANSIReader interface {
+	ReadScreenANSI(ctx context.Context, sess Session, lines int) (ScreenSnapshot, error)
 }
 
 // HashScreen returns a short deterministic SHA-256 fingerprint for normalized screen text,

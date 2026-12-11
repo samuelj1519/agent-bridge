@@ -230,3 +230,37 @@ test('bundle manifest, locales, icon, and client.js syntax are valid', () => {
   );
   assert.ok(text.indexOf('s-app') < text.indexOf('s-work'));
 });
+
+test('src/ansi.ts parses semicolon, colon, 256-color, TrueColor SGR and semantic plain fallback', async () => {
+  const { parseANSILines } = await import('./src/ansi.ts');
+
+  // 1. Semicolon 16-color + bold + 256-color + TrueColor in light vs dark palettes.
+  const sgr = '\x1b[1;31mERR\x1b[0m \x1b[38;5;34m256g\x1b[0m \x1b[38;2;255;255;255mwhite\x1b[0m';
+  const lightLines = parseANSILines(sgr, true, false);
+  const darkLines = parseANSILines(sgr, true, true);
+  assert.equal(lightLines.length, 1);
+  assert.equal(lightLines[0][0].text, 'ERR');
+  assert.equal(lightLines[0][0].bold, true);
+  assert.notEqual(lightLines[0][0].fg, darkLines[0][0].fg, 'light and dark palettes must differ for contrast');
+  // Pure white TrueColor foreground on light theme should be darkened for legibility.
+  const lightWhiteSpan = lightLines[0].find((sp) => sp.text === 'white');
+  assert.ok(lightWhiteSpan?.fg && lightWhiteSpan.fg !== 'rgb(255, 255, 255)');
+
+  // 2. ITU T.416 colon-delimited SGR: 38:5:n, 38:2::r:g:b, 4:3 underline.
+  const colon = '\x1b[38:2::10:120:200;4:3mcolon\x1b[0m \x1b[38:5:196mred256\x1b[0m';
+  const colonLines = parseANSILines(colon, true, true);
+  assert.equal(colonLines[0][0].text, 'colon');
+  assert.equal(colonLines[0][0].underline, true);
+  assert.equal(colonLines[0][0].fg, 'rgb(10, 120, 200)');
+  const red256 = colonLines[0].find((sp) => sp.text === 'red256');
+  assert.ok(red256?.fg?.startsWith('rgb('));
+
+  // 3. Plain-text semantic highlighter (herdr-core / fallback mode).
+  const plain = parseANSILines('+ added\n- removed\nFAIL pkg/foo\nPASS pkg/bar\ninternal/hud/hud.go:42 boom', false, false);
+  assert.equal(plain.length, 5);
+  assert.ok(plain[0][0].fg, 'diff + line should be colored');
+  assert.ok(plain[1][0].fg, 'diff - line should be colored');
+  assert.equal(plain[2][0].bold, true);
+  assert.equal(plain[3][0].bold, true);
+  assert.ok(plain[4].some((sp) => sp.text === 'internal/hud/hud.go:42' && sp.underline));
+});

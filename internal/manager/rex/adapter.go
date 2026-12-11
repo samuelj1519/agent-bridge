@@ -4,6 +4,7 @@ package rex
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ const (
 	defaultCallTimeout = 10 * time.Second
 	macOSBundledRexBin = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
 	terminalCreator    = "com.superlogical.terminal"
+	maxCaptureBytes    = 512 * 1024
 )
 
 // Adapter drives a local (or remote -S) Rex server through the rex CLI.
@@ -226,7 +228,7 @@ func (a *Adapter) ReadScreen(ctx context.Context, sess manager.Session, lines in
 	if err != nil {
 		return manager.ScreenSnapshot{}, err
 	}
-	raw, err := a.runCmd(ctx, bin, sess.Endpoint, "capture", "-s", sess.NativeID, "-b", sess.NativeID, "--trim")
+	raw, err := a.runCmdTail(ctx, bin, sess.Endpoint, maxCaptureBytes, "capture", "-s", sess.NativeID, "-b", sess.NativeID, "--trim")
 	if err != nil {
 		return manager.ScreenSnapshot{}, err
 	}
@@ -487,6 +489,50 @@ func (a *Adapter) runCmd(ctx context.Context, bin, server string, subArgs ...str
 		return nil, fmt.Errorf("rex %s: %w", strings.Join(subArgs, " "), err)
 	}
 	return out, nil
+}
+
+// tailBuffer keeps only the most recent limit bytes written to it so large scrollback
+// captures cannot allocate unbounded memory.
+type tailBuffer struct {
+	limit int
+	buf   []byte
+}
+
+func (tb *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if tb.limit <= 0 {
+		return n, nil
+	}
+	if len(p) >= tb.limit {
+		tb.buf = append(tb.buf[:0], p[len(p)-tb.limit:]...)
+		return n, nil
+	}
+	if len(tb.buf)+len(p) > tb.limit {
+		drop := len(tb.buf) + len(p) - tb.limit
+		copy(tb.buf, tb.buf[drop:])
+		tb.buf = tb.buf[:len(tb.buf)-drop]
+	}
+	tb.buf = append(tb.buf, p...)
+	return n, nil
+}
+
+func (a *Adapter) runCmdTail(ctx context.Context, bin, server string, maxBytes int, subArgs ...string) ([]byte, error) {
+	callCtx, cancel := context.WithTimeout(ctx, a.timeout())
+	defer cancel()
+
+	args := append(baseArgs(server), subArgs...)
+	cmd := exec.CommandContext(callCtx, bin, args...)
+	stdout := &tailBuffer{limit: maxBytes}
+	var stderr bytes.Buffer
+	cmd.Stdout = stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, fmt.Errorf("rex %s: %w (%s)", strings.Join(subArgs, " "), err, msg)
+		}
+		return nil, fmt.Errorf("rex %s: %w", strings.Join(subArgs, " "), err)
+	}
+	return stdout.buf, nil
 }
 
 func attachCmd(server, blockID string) string {

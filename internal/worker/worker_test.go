@@ -184,3 +184,45 @@ func TestDetectInteractiveState(t *testing.T) {
 		t.Fatalf("DetectInteractiveState(idle) = %q, %+v; want empty", st, card)
 	}
 }
+
+func TestCleanScreenAndSanitizeANSI(t *testing.T) {
+	// 1. Colon-SGR (ITU T.416), Kitty keyboard CSI, DCS/APC/OSC must all be stripped in CleanScreen.
+	raw := "\x1b]0;title\x07\x1bP1+q544e\x1b\\\x1b[>1u\x1b[38:2::255:128:0morange\x1b[4:3munder\x1b[0m\n\x1b[32m+ added line\x1b[0m"
+	cleaned := CleanScreen(raw, 20)
+	if cleaned != "orangeunder\n+ added line" {
+		t.Fatalf("CleanScreen(colon/dcs/osc) = %q; want %q", cleaned, "orangeunder\n+ added line")
+	}
+
+	// 2. SanitizeANSI keeps SGR (both semicolon and colon), strips OSC/DCS/non-SGR CSI/BEL/NUL.
+	san := SanitizeANSI(raw+"\x1b[2J\x1b[10;5H\x00", 20)
+	if !strings.Contains(san, "\x1b[38:2::255:128:0m") || !strings.Contains(san, "\x1b[32m+ added line\x1b[0m") {
+		t.Fatalf("SanitizeANSI dropped valid SGR: %q", san)
+	}
+	if strings.Contains(san, "\x1b]0;") || strings.Contains(san, "\x1bP") || strings.Contains(san, "\x1b[2J") || strings.Contains(san, "\x00") {
+		t.Fatalf("SanitizeANSI kept unsafe escape/control bytes: %q", san)
+	}
+	// Stripping SGR from SanitizeANSI must match CleanScreen identically (approval hash parity).
+	if CleanScreen(san, 20) != cleaned {
+		t.Fatalf("CleanScreen(SanitizeANSI) = %q; want %q", CleanScreen(san, 20), cleaned)
+	}
+
+	// 3. SGR opened on earlier sliced lines or before \r must be carried forward cleanly.
+	multi := "\x1b[31mheader\nstill red\nold\rnew red"
+	sliced := SanitizeANSI(multi, 2)
+	if !strings.HasPrefix(sliced, "\x1b[31mstill red\n") || !strings.Contains(sliced, "new red") || strings.Contains(sliced, "old") {
+		t.Fatalf("SanitizeANSI(slice+cr) = %q", sliced)
+	}
+
+	// 4. UTF-8 rune and SGR boundary safe truncation on >4KiB line.
+	longLine := "\x1b[32m" + strings.Repeat("中", 2000) + "\x1b[0m"
+	cut := SanitizeANSI(longLine, 5)
+	if len(cut) > maxANSILineBytes+len("\x1b[0m") || !strings.HasSuffix(cut, "\x1b[0m") {
+		t.Fatalf("SanitizeANSI(longLine) len=%d suffix=%q", len(cut), cut[max(0, len(cut)-8):])
+	}
+	// Ensure valid UTF-8 after truncation.
+	for i, r := range cut {
+		if r == '\ufffd' {
+			t.Fatalf("invalid UTF-8 rune at byte %d after truncation", i)
+		}
+	}
+}

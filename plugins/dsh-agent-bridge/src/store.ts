@@ -2,6 +2,7 @@ import * as React from 'react';
 import {
   TAB_KIND,
   type DshClientContext,
+  type InspectBatchItem,
   type InspectOutput,
   type RawSpaceProps,
   type ResolvedSpaceProps,
@@ -36,6 +37,7 @@ export function createWorkbenchStore(ctx: DshClientContext): WorkbenchStore {
     showAllSpaces: false,
     lang: 'zh',
     dockVisible: false,
+    terminalLayout: 'single',
     dismissedFailed: {},
     drafts: {},
     conflicts: {},
@@ -113,11 +115,76 @@ export function createWorkbenchStore(ctx: DshClientContext): WorkbenchStore {
     extra: Record<string, unknown> = {},
   ): Promise<InspectOutput | null> => {
     if (!sessionId) return null;
-    const out = await rpc<InspectOutput>('agentBridge/inspect', { sessionId, lines, ...extra });
+    const out = await rpc<InspectOutput>('agentBridge/inspect', {
+      sessionId,
+      lines,
+      ansi: true,
+      ...extra,
+    });
     setState({
       inspectCache: { ...state.inspectCache, [sessionId]: out },
     });
     return out;
+  };
+
+  const inspectBatch = async (sessionIds: string[], lines = 45, ansi = true): Promise<void> => {
+    const unique = Array.from(new Set(sessionIds.filter(Boolean))).slice(0, 8);
+    if (unique.length === 0) return;
+    const knownHashes: Record<string, string> = {};
+    for (const id of unique) {
+      const cached = state.inspectCache[id];
+      if (cached?.render_hash) knownHashes[id] = cached.render_hash;
+    }
+    const out = await rpc<{ items?: InspectBatchItem[] }>('agentBridge/inspectBatch', {
+      session_ids: unique,
+      lines,
+      ansi,
+      known_hashes: knownHashes,
+    });
+    const items = out?.items || [];
+    if (items.length === 0) return;
+
+    const nextCache = { ...state.inspectCache };
+    let sessionsChanged = false;
+    const patchById = new Map<string, InspectBatchItem>();
+    for (const item of items) {
+      if (!item || !item.session_id || item.error) continue;
+      patchById.set(item.session_id, item);
+      const prev = nextCache[item.session_id];
+      if (item.unchanged && prev) {
+        nextCache[item.session_id] = {
+          ...prev,
+          screen_hash: item.screen_hash || prev.screen_hash,
+          render_hash: item.render_hash || prev.render_hash,
+          alert: item.alert,
+        };
+      } else {
+        nextCache[item.session_id] = {
+          ...(prev || {}),
+          screen: item.screen ?? prev?.screen ?? '',
+          ansi_screen: item.ansi ? (item.ansi_screen ?? prev?.ansi_screen ?? '') : '',
+          ansi: Boolean(item.ansi),
+          screen_hash: item.screen_hash || prev?.screen_hash || '',
+          render_hash: item.render_hash || prev?.render_hash || '',
+          alert: item.alert,
+        };
+      }
+    }
+
+    const nextSessions = state.sessions.map((s) => {
+      const p = patchById.get(s.id);
+      if (!p) return s;
+      const nextState = p.state || s.state;
+      const nextHash = p.screen_hash || s.screen_hash;
+      const nextProg = p.progress || s.progress;
+      if (nextState !== s.state || nextHash !== s.screen_hash || nextProg !== s.progress || p.alert !== s.alert) {
+        sessionsChanged = true;
+        return { ...s, state: nextState, screen_hash: nextHash, progress: nextProg, alert: p.alert ?? s.alert };
+      }
+      return s;
+    });
+
+    setState(sessionsChanged ? { inspectCache: nextCache, sessions: nextSessions } : { inspectCache: nextCache });
   };
 
   const refresh = async () => {
@@ -416,10 +483,15 @@ export function createWorkbenchStore(ctx: DshClientContext): WorkbenchStore {
       if (dockMountCount <= 0 || !state.connected) return;
       if (typeof document !== 'undefined' && document.hidden) return;
       const spaceList = filterSpaceSessions(state, activeWorkspaceCwd);
-      const selId = getSelectedSessionId(spaceList, activeWorkspaceCwd);
-      const sel = spaceList.find((s) => s.id === selId);
-      if (sel && (sel.state === 'working' || sel.state === 'starting' || sel.state === 'needs_approval')) {
-        void inspectSession(sel.id, 40).catch(() => {});
+      if (state.terminalLayout === 'grid' && spaceList.length > 0) {
+        const ids = spaceList.slice(0, 8).map((s) => s.id);
+        void inspectBatch(ids, 45, true).catch(() => {});
+      } else {
+        const selId = getSelectedSessionId(spaceList, activeWorkspaceCwd);
+        const sel = spaceList.find((s) => s.id === selId);
+        if (sel && (sel.state === 'working' || sel.state === 'starting' || sel.state === 'needs_approval')) {
+          void inspectSession(sel.id, 40).catch(() => {});
+        }
       }
       if (spaceList.some((s) => s.state === 'working' || s.state === 'starting')) {
         void refresh();
@@ -469,6 +541,7 @@ export function createWorkbenchStore(ctx: DshClientContext): WorkbenchStore {
       setState({ dockVisible: dockMountCount > 0 });
     },
     setShowAllSpaces: (v) => setState({ showAllSpaces: Boolean(v) }),
+    setTerminalLayout: (layout) => setState({ terminalLayout: layout === 'grid' ? 'grid' : 'single' }),
     setLang: (lang) => setState({ lang: lang === 'en' ? 'en' : 'zh' }),
     setDraft: (sessionId, text) => setState({ drafts: { ...state.drafts, [sessionId]: text } }),
     dismissFailed: (sessionId) => setState({ dismissedFailed: { ...state.dismissedFailed, [sessionId]: true } }),
@@ -477,6 +550,7 @@ export function createWorkbenchStore(ctx: DshClientContext): WorkbenchStore {
     showToast,
     refresh,
     inspectSession,
+    inspectBatch,
     approveSession,
     sendInput,
     startWorker,

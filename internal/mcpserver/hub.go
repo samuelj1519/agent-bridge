@@ -942,17 +942,78 @@ func (h *Hub) SetTaskStatus(ctx context.Context, taskID, status string) error {
 	return h.store.UpdateTaskStatus(ctx, strings.TrimSpace(taskID), norm)
 }
 
+// InspectScreenOutput extends InspectOutput with HUD-only ANSI render fields
+// without altering the MCP bridge_inspect JSON schema.
+type InspectScreenOutput struct {
+	InspectOutput
+	ANSIScreen string `json:"ansi_screen,omitempty"`
+	ANSI       bool   `json:"ansi,omitempty"`
+	RenderHash string `json:"render_hash,omitempty"`
+}
+
+// InspectBatchInput is the HUD-only batch screen polling request.
+type InspectBatchInput struct {
+	SessionIDs  []string          `json:"session_ids"`
+	Lines       int               `json:"lines,omitempty"`
+	ANSI        bool              `json:"ansi,omitempty"`
+	KnownHashes map[string]string `json:"known_hashes,omitempty"`
+}
+
+// InspectBatchItem holds one session's result inside InspectBatchOutput.
+type InspectBatchItem struct {
+	SessionID  string            `json:"session_id"`
+	State      string            `json:"state,omitempty"`
+	Progress   string            `json:"progress,omitempty"`
+	ScreenHash string            `json:"screen_hash,omitempty"`
+	RenderHash string            `json:"render_hash,omitempty"`
+	Unchanged  bool              `json:"unchanged,omitempty"`
+	ANSI       bool              `json:"ansi,omitempty"`
+	Screen     string            `json:"screen,omitempty"`
+	ANSIScreen string            `json:"ansi_screen,omitempty"`
+	Alert      *worker.AlertCard `json:"alert,omitempty"`
+	Error      string            `json:"error,omitempty"`
+}
+
+// InspectBatchOutput is returned by POST /api/inspect/batch.
+type InspectBatchOutput struct {
+	Items []InspectBatchItem `json:"items"`
+}
+
+const (
+	maxBatchInspectSessions = 8
+	maxBatchInspectWorkers  = 4
+	batchInspectItemTimeout = 2 * time.Second
+)
+
+func computeRenderHash(isANSI bool, lines int, plainScreen, ansiScreen string) string {
+	payload := plainScreen
+	if isANSI {
+		payload = ansiScreen
+	}
+	return manager.HashScreen(fmt.Sprintf("%t:%d\n%s", isANSI, lines, payload))
+}
+
 // Inspect reads cleaned screen output, optionally updates the task handoff summary, task status, or stops the worker.
 func (h *Hub) Inspect(ctx context.Context, in InspectInput) (InspectOutput, error) {
-	sess, adapter, err := h.resolveSession(ctx, in.SessionID)
+	out, err := h.InspectScreen(ctx, in, false)
 	if err != nil {
 		return InspectOutput{}, err
+	}
+	return out.InspectOutput, nil
+}
+
+// InspectScreen is the extended HUD inspection entrypoint supporting optional SGR ANSI capture
+// and independent render_hash calculation while preserving 25-line canonical screen_hash.
+func (h *Hub) InspectScreen(ctx context.Context, in InspectInput, wantANSI bool) (InspectScreenOutput, error) {
+	sess, adapter, err := h.resolveSession(ctx, in.SessionID)
+	if err != nil {
+		return InspectScreenOutput{}, err
 	}
 
 	stopped := false
 	if in.Stop {
 		if err := adapter.Interrupt(ctx, toManagerSession(sess), in.ForceKill); err != nil {
-			return InspectOutput{}, err
+			return InspectScreenOutput{}, err
 		}
 		stopped = true
 	}
@@ -960,17 +1021,17 @@ func (h *Hub) Inspect(ctx context.Context, in InspectInput) (InspectOutput, erro
 	savedTaskMeta := false
 	if note := strings.TrimSpace(in.HandoffNote); note != "" && sess.TaskID != "" {
 		if err := h.store.UpdateTaskHandoff(ctx, sess.TaskID, note, strings.TrimSpace(in.UserAgent)); err != nil {
-			return InspectOutput{}, err
+			return InspectScreenOutput{}, err
 		}
 		savedTaskMeta = true
 	}
 	taskStatus := strings.ToLower(strings.TrimSpace(in.TaskStatus))
 	if taskStatus != "" {
 		if sess.TaskID == "" {
-			return InspectOutput{}, errors.New("session is not bound to a task")
+			return InspectScreenOutput{}, errors.New("session is not bound to a task")
 		}
 		if err := h.SetTaskStatus(ctx, sess.TaskID, taskStatus); err != nil {
-			return InspectOutput{}, err
+			return InspectScreenOutput{}, err
 		}
 		savedTaskMeta = true
 	}
@@ -984,7 +1045,16 @@ func (h *Hub) Inspect(ctx context.Context, in InspectInput) (InspectOutput, erro
 		readLines = approvalHashLines
 	}
 	timeline := h.sessionTimeline(ctx, sess.ID, 15)
-	snap, err := adapter.ReadScreen(ctx, toManagerSession(sess), readLines)
+	var snap manager.ScreenSnapshot
+	if wantANSI {
+		if ansiReader, ok := adapter.(manager.ANSIReader); ok {
+			snap, err = ansiReader.ReadScreenANSI(ctx, toManagerSession(sess), readLines)
+		} else {
+			snap, err = adapter.ReadScreen(ctx, toManagerSession(sess), readLines)
+		}
+	} else {
+		snap, err = adapter.ReadScreen(ctx, toManagerSession(sess), readLines)
+	}
 	if err != nil {
 		st := manager.State(sess.State)
 		if savedTaskMeta || stopped || st == manager.StateExited || st == manager.StateFailed {
@@ -992,23 +1062,34 @@ func (h *Hub) Inspect(ctx context.Context, in InspectInput) (InspectOutput, erro
 			view.Progress = h.getSessionProgress(sess.ID)
 			alert := worker.ExtractAlert(st, "", nil, "")
 			view.Alert = alert
-			return InspectOutput{
-				Session:     view,
-				Screen:      "(terminal closed; screen unavailable)",
-				ScreenHash:  sess.ScreenHash,
-				Alert:       alert,
-				Timeline:    timeline,
-				HandoffNote: strings.TrimSpace(in.HandoffNote),
-				TaskStatus:  taskStatus,
-				Stopped:     stopped,
+			closedMsg := "(terminal closed; screen unavailable)"
+			return InspectScreenOutput{
+				InspectOutput: InspectOutput{
+					Session:     view,
+					Screen:      closedMsg,
+					ScreenHash:  sess.ScreenHash,
+					Alert:       alert,
+					Timeline:    timeline,
+					HandoffNote: strings.TrimSpace(in.HandoffNote),
+					TaskStatus:  taskStatus,
+					Stopped:     stopped,
+				},
+				RenderHash: computeRenderHash(false, lines, closedMsg, ""),
 			}, nil
 		}
-		return InspectOutput{}, err
+		return InspectScreenOutput{}, err
 	}
 	hash := canonicalScreenHash(snap.Text)
 	_ = h.store.UpdateSessionScreenHash(ctx, sess.ID, hash)
 
 	displayScreen := worker.TailLines(snap.Text, lines)
+	isANSI := wantANSI && snap.ANSI
+	displayANSI := ""
+	if isANSI {
+		displayANSI = worker.SanitizeANSI(snap.ANSIText, lines)
+	}
+	renderHash := computeRenderHash(isANSI, lines, displayScreen, displayANSI)
+
 	view := toSessionSummary(sess)
 	view.ScreenHash = hash
 	if p := worker.ExtractProgressLine(snap.Text); p != "" {
@@ -1028,16 +1109,94 @@ func (h *Hub) Inspect(ctx context.Context, in InspectInput) (InspectOutput, erro
 	}
 	view.Alert = alert
 
-	return InspectOutput{
-		Session:     view,
-		Screen:      displayScreen,
-		ScreenHash:  hash,
-		Alert:       alert,
-		Timeline:    timeline,
-		HandoffNote: strings.TrimSpace(in.HandoffNote),
-		TaskStatus:  taskStatus,
-		Stopped:     stopped,
+	return InspectScreenOutput{
+		InspectOutput: InspectOutput{
+			Session:     view,
+			Screen:      displayScreen,
+			ScreenHash:  hash,
+			Alert:       alert,
+			Timeline:    timeline,
+			HandoffNote: strings.TrimSpace(in.HandoffNote),
+			TaskStatus:  taskStatus,
+			Stopped:     stopped,
+		},
+		ANSIScreen: displayANSI,
+		ANSI:       isANSI,
+		RenderHash: renderHash,
 	}, nil
+}
+
+// InspectBatch concurrently reads up to 8 sessions (max 4 in flight, 2s per-session timeout)
+// and short-circuits unchanged viewports via known_hashes when no alert is active.
+func (h *Hub) InspectBatch(ctx context.Context, in InspectBatchInput) (InspectBatchOutput, error) {
+	seen := make(map[string]bool, len(in.SessionIDs))
+	ids := make([]string, 0, len(in.SessionIDs))
+	for _, raw := range in.SessionIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return InspectBatchOutput{Items: []InspectBatchItem{}}, nil
+	}
+	if len(ids) > maxBatchInspectSessions {
+		return InspectBatchOutput{}, fmt.Errorf("too many session_ids (%d): max %d per batch", len(ids), maxBatchInspectSessions)
+	}
+	lines := in.Lines
+	if lines <= 0 {
+		lines = 45
+	}
+	if lines < 10 {
+		lines = 10
+	}
+	if lines > 120 {
+		lines = 120
+	}
+
+	items := make([]InspectBatchItem, len(ids))
+	sem := make(chan struct{}, maxBatchInspectWorkers)
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Add(1)
+		go func(idx int, sid string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				items[idx] = InspectBatchItem{SessionID: sid, Error: ctx.Err().Error()}
+				return
+			}
+			itemCtx, cancel := context.WithTimeout(ctx, batchInspectItemTimeout)
+			defer cancel()
+			out, err := h.InspectScreen(itemCtx, InspectInput{SessionID: sid, Lines: lines}, in.ANSI)
+			if err != nil {
+				items[idx] = InspectBatchItem{SessionID: sid, Error: err.Error()}
+				return
+			}
+			item := InspectBatchItem{
+				SessionID:  sid,
+				State:      out.Session.State,
+				Progress:   out.Session.Progress,
+				ScreenHash: out.ScreenHash,
+				RenderHash: out.RenderHash,
+				ANSI:       out.ANSI,
+				Alert:      out.Alert,
+			}
+			if prevHash := strings.TrimSpace(in.KnownHashes[sid]); prevHash != "" && prevHash == out.RenderHash && out.Alert == nil {
+				item.Unchanged = true
+			} else {
+				item.Screen = out.Screen
+				item.ANSIScreen = out.ANSIScreen
+			}
+			items[idx] = item
+		}(i, id)
+	}
+	wg.Wait()
+	return InspectBatchOutput{Items: items}, nil
 }
 
 // WatchInput is the parameter struct for bridge_watch.

@@ -57,12 +57,29 @@ export interface TimelineEntry {
 export interface InspectOutput {
   session?: SessionSummary;
   screen?: string;
+  ansi_screen?: string;
+  ansi?: boolean;
   screen_hash?: string;
+  render_hash?: string;
   alert?: AlertCard;
   timeline?: TimelineEntry[];
   handoff_note?: string;
   task_status?: string;
   stopped?: boolean;
+}
+
+export interface InspectBatchItem {
+  session_id: string;
+  state?: WorkerState;
+  progress?: string;
+  screen_hash?: string;
+  render_hash?: string;
+  unchanged?: boolean;
+  ansi?: boolean;
+  screen?: string;
+  ansi_screen?: string;
+  alert?: AlertCard;
+  error?: string;
 }
 
 export interface WatchSnapshot {
@@ -104,6 +121,7 @@ export interface WorkbenchState {
   showAllSpaces: boolean;
   lang: 'zh' | 'en';
   dockVisible: boolean;
+  terminalLayout: 'single' | 'grid';
   dismissedFailed: Record<string, boolean>;
   drafts: Record<string, string>;
   conflicts: Record<string, ApprovalConflict>;
@@ -132,6 +150,7 @@ export interface WorkbenchStore {
   setActiveSpaceContext: (sessionId: string, cwd?: string) => void;
   trackDockMount: (mounted: boolean) => void;
   setShowAllSpaces: (v: boolean) => void;
+  setTerminalLayout: (layout: 'single' | 'grid') => void;
   setLang: (lang: 'zh' | 'en') => void;
   setDraft: (sessionId: string, text: string) => void;
   dismissFailed: (sessionId: string) => void;
@@ -140,6 +159,7 @@ export interface WorkbenchStore {
   showToast: (text: string, isError?: boolean) => void;
   refresh: () => Promise<unknown>;
   inspectSession: (sessionId: string, lines?: number, extra?: Record<string, unknown>) => Promise<InspectOutput | null>;
+  inspectBatch: (sessionIds: string[], lines?: number, ansi?: boolean) => Promise<void>;
   approveSession: (sessionId: string, decision: string, expectedScreenHash: string) => Promise<ApproveResult>;
   sendInput: (sessionId: string, text: string) => Promise<void>;
   startWorker: (input: StartWorkerInput) => Promise<{ session_id?: string; task_id?: string }>;

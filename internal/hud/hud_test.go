@@ -3,6 +3,8 @@ package hud
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"github.com/samuelj1519/agent-bridge/internal/manager"
 	"github.com/samuelj1519/agent-bridge/internal/mcpserver"
 	"github.com/samuelj1519/agent-bridge/internal/store"
+	"github.com/samuelj1519/agent-bridge/internal/worker"
 )
 
 func TestHUDRoutesSSEAndNotifier(t *testing.T) {
@@ -259,4 +262,192 @@ func TestHUDRoutesSSEAndNotifier(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("expected OS notification callback to fire on needs_approval")
+}
+
+type fakeANSIAdapter struct {
+	mu      sync.Mutex
+	kind    manager.Kind
+	screens map[string]string
+}
+
+func (f *fakeANSIAdapter) Kind() manager.Kind { return f.kind }
+func (f *fakeANSIAdapter) Discover(context.Context) ([]manager.Endpoint, error) {
+	return nil, nil
+}
+func (f *fakeANSIAdapter) ListSessions(context.Context, manager.Endpoint) ([]manager.Session, error) {
+	return nil, nil
+}
+func (f *fakeANSIAdapter) SpawnSession(context.Context, manager.Endpoint, manager.SpawnRequest) (manager.Session, error) {
+	return manager.Session{}, nil
+}
+func (f *fakeANSIAdapter) SendInput(context.Context, manager.Session, string) error { return nil }
+func (f *fakeANSIAdapter) SendKeys(context.Context, manager.Session, []string) error {
+	return nil
+}
+func (f *fakeANSIAdapter) Interrupt(context.Context, manager.Session, bool) error { return nil }
+func (f *fakeANSIAdapter) Subscribe(context.Context, manager.Endpoint, func(manager.Event)) error {
+	return nil
+}
+
+func (f *fakeANSIAdapter) ReadScreen(_ context.Context, sess manager.Session, lines int) (manager.ScreenSnapshot, error) {
+	f.mu.Lock()
+	raw, ok := f.screens[sess.NativeID]
+	f.mu.Unlock()
+	if !ok {
+		return manager.ScreenSnapshot{}, fmt.Errorf("missing native session %s", sess.NativeID)
+	}
+	cleaned := worker.CleanScreen(raw, lines)
+	return manager.ScreenSnapshot{Text: cleaned, ScreenHash: manager.HashScreen(cleaned)}, nil
+}
+
+func (f *fakeANSIAdapter) ReadScreenANSI(_ context.Context, sess manager.Session, lines int) (manager.ScreenSnapshot, error) {
+	f.mu.Lock()
+	raw, ok := f.screens[sess.NativeID]
+	f.mu.Unlock()
+	if !ok {
+		return manager.ScreenSnapshot{}, fmt.Errorf("missing native session %s", sess.NativeID)
+	}
+	cleaned := worker.CleanScreen(raw, lines)
+	ansi := worker.SanitizeANSI(raw, lines)
+	return manager.ScreenSnapshot{
+		Text:       cleaned,
+		ANSIText:   ansi,
+		ANSI:       true,
+		ScreenHash: manager.HashScreen(cleaned),
+	}, nil
+}
+
+func TestInspectANSIAndBatch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "bridge.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Build a 40-line screen so lines 1..15 sit above the 25-line approval hash window.
+	buildLines := func(topLine string) string {
+		lines := make([]string, 0, 40)
+		lines = append(lines, "\x1b[32m"+topLine+"\x1b[0m")
+		for i := 2; i <= 40; i++ {
+			lines = append(lines, fmt.Sprintf("\x1b[36mline-%02d\x1b[0m", i))
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	adp := &fakeANSIAdapter{
+		kind: manager.KindHerdr,
+		screens: map[string]string{
+			"p1": buildLines("top-v1"),
+			"p2": "Allow tool run?\n› 1. Allow\n  2. Deny",
+		},
+	}
+	hub := mcpserver.NewHub(st, adp)
+	for _, s := range []store.Session{
+		{ID: "s-1", ManagerKind: string(manager.KindHerdr), ManagerEndpoint: "/tmp/h.sock", NativeID: "p1", WorkerKind: "agy", State: string(manager.StateWorking)},
+		{ID: "s-2", ManagerKind: string(manager.KindHerdr), ManagerEndpoint: "/tmp/h.sock", NativeID: "p2", WorkerKind: "codex", State: string(manager.StateNeedsApproval)},
+	} {
+		if _, err := st.UpsertSession(ctx, s); err != nil {
+			t.Fatalf("UpsertSession(%s): %v", s.ID, err)
+		}
+	}
+
+	mux := http.NewServeMux()
+	Mount(mux, hub, "hud-secret")
+	ts := httptest.NewServer(mcpserver.LocalhostGuard(mux))
+	defer ts.Close()
+
+	postJSON := func(path, body string) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("NewRequest %s: %v", path, err)
+		}
+		req.Header.Set("Authorization", "Bearer hud-secret")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var buf strings.Builder
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(make([]byte, 0, 64*1024), 512*1024)
+		for sc.Scan() {
+			buf.WriteString(sc.Text())
+		}
+		return resp, []byte(buf.String())
+	}
+
+	// 1. /api/inspect with ansi:true returns ANSI text while preserving exact 25-line screen_hash parity.
+	respPlain, rawPlain := postJSON("/api/inspect", `{"session_id":"s-1","lines":40,"ansi":false}`)
+	respANSI, rawANSI := postJSON("/api/inspect", `{"session_id":"s-1","lines":40,"ansi":true}`)
+	if respPlain.StatusCode != http.StatusOK || respANSI.StatusCode != http.StatusOK {
+		t.Fatalf("inspect status plain=%d ansi=%d", respPlain.StatusCode, respANSI.StatusCode)
+	}
+	var outPlain, outANSI mcpserver.InspectScreenOutput
+	if err := json.Unmarshal(rawPlain, &outPlain); err != nil {
+		t.Fatalf("unmarshal plain: %v", err)
+	}
+	if err := json.Unmarshal(rawANSI, &outANSI); err != nil {
+		t.Fatalf("unmarshal ansi: %v", err)
+	}
+	if !outANSI.ANSI || !strings.Contains(outANSI.ANSIScreen, "\x1b[32mtop-v1\x1b[0m") {
+		t.Fatalf("expected ANSI screen, got %+v", outANSI)
+	}
+	if outPlain.ScreenHash != outANSI.ScreenHash {
+		t.Fatalf("25-line screen_hash mismatch: plain=%s ansi=%s", outPlain.ScreenHash, outANSI.ScreenHash)
+	}
+	if outPlain.RenderHash == "" || outANSI.RenderHash == "" || outPlain.RenderHash == outANSI.RenderHash {
+		t.Fatalf("expected distinct non-empty render hashes: plain=%s ansi=%s", outPlain.RenderHash, outANSI.RenderHash)
+	}
+
+	// 2. /api/inspect/batch dedupes, handles known_hashes, bypasses unchanged on active alert, and isolates errors.
+	_, rawBatch := postJSON("/api/inspect/batch", fmt.Sprintf(
+		`{"session_ids":["s-1","s-1","s-2","s-missing"],"lines":40,"ansi":true,"known_hashes":{"s-1":%q,"s-2":"any"}}`,
+		outANSI.RenderHash,
+	))
+	var batch mcpserver.InspectBatchOutput
+	if err := json.Unmarshal(rawBatch, &batch); err != nil {
+		t.Fatalf("unmarshal batch: %v", err)
+	}
+	if len(batch.Items) != 3 {
+		t.Fatalf("batch len = %d; want 3 (deduped)", len(batch.Items))
+	}
+	if !batch.Items[0].Unchanged || batch.Items[0].Screen != "" || batch.Items[0].ScreenHash != outANSI.ScreenHash {
+		t.Fatalf("s-1 item = %+v; want unchanged=true with 25-line screen_hash", batch.Items[0])
+	}
+	if batch.Items[1].Unchanged || batch.Items[1].Alert == nil {
+		t.Fatalf("s-2 item = %+v; want active alert to bypass unchanged", batch.Items[1])
+	}
+	if batch.Items[2].Error == "" {
+		t.Fatalf("s-missing item = %+v; want isolated error", batch.Items[2])
+	}
+
+	// 3. Changing line 1 (above the 25-line approval hash window) MUST invalidate render_hash even with ansi:false.
+	adp.mu.Lock()
+	adp.screens["p1"] = buildLines("top-v2")
+	adp.mu.Unlock()
+	_, rawBatch2 := postJSON("/api/inspect/batch", fmt.Sprintf(
+		`{"session_ids":["s-1"],"lines":40,"ansi":false,"known_hashes":{"s-1":%q}}`,
+		outPlain.RenderHash,
+	))
+	var batch2 mcpserver.InspectBatchOutput
+	if err := json.Unmarshal(rawBatch2, &batch2); err != nil {
+		t.Fatalf("unmarshal batch2: %v", err)
+	}
+	if batch2.Items[0].Unchanged || batch2.Items[0].ScreenHash != outPlain.ScreenHash || !strings.Contains(batch2.Items[0].Screen, "top-v2") {
+		t.Fatalf("upper-viewport change was missed or broke screen_hash: %+v", batch2.Items[0])
+	}
+
+	// 4. Reject >8 sessions and allow empty batch.
+	respTooMany, _ := postJSON("/api/inspect/batch", `{"session_ids":["1","2","3","4","5","6","7","8","9"]}`)
+	if respTooMany.StatusCode != http.StatusBadRequest {
+		t.Fatalf("batch >8 status = %d; want 400", respTooMany.StatusCode)
+	}
+	respEmpty, rawEmpty := postJSON("/api/inspect/batch", `{"session_ids":[]}`)
+	if respEmpty.StatusCode != http.StatusOK || !strings.Contains(string(rawEmpty), `"items":[]`) {
+		t.Fatalf("empty batch = %d %s", respEmpty.StatusCode, string(rawEmpty))
+	}
 }

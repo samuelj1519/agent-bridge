@@ -189,6 +189,7 @@ window.__ModuleLoader__.load({
         showAllSpaces: false,
         lang: "zh",
         dockVisible: false,
+        terminalLayout: "single",
         dismissedFailed: {},
         drafts: {},
         conflicts: {},
@@ -249,11 +250,72 @@ window.__ModuleLoader__.load({
       };
       const inspectSession = async (sessionId, lines = 40, extra = {}) => {
         if (!sessionId) return null;
-        const out = await rpc("agentBridge/inspect", { sessionId, lines, ...extra });
+        const out = await rpc("agentBridge/inspect", {
+          sessionId,
+          lines,
+          ansi: true,
+          ...extra
+        });
         setState({
           inspectCache: { ...state.inspectCache, [sessionId]: out }
         });
         return out;
+      };
+      const inspectBatch = async (sessionIds, lines = 45, ansi = true) => {
+        const unique = Array.from(new Set(sessionIds.filter(Boolean))).slice(0, 8);
+        if (unique.length === 0) return;
+        const knownHashes = {};
+        for (const id of unique) {
+          const cached = state.inspectCache[id];
+          if (cached?.render_hash) knownHashes[id] = cached.render_hash;
+        }
+        const out = await rpc("agentBridge/inspectBatch", {
+          session_ids: unique,
+          lines,
+          ansi,
+          known_hashes: knownHashes
+        });
+        const items = out?.items || [];
+        if (items.length === 0) return;
+        const nextCache = { ...state.inspectCache };
+        let sessionsChanged = false;
+        const patchById = /* @__PURE__ */ new Map();
+        for (const item of items) {
+          if (!item || !item.session_id || item.error) continue;
+          patchById.set(item.session_id, item);
+          const prev = nextCache[item.session_id];
+          if (item.unchanged && prev) {
+            nextCache[item.session_id] = {
+              ...prev,
+              screen_hash: item.screen_hash || prev.screen_hash,
+              render_hash: item.render_hash || prev.render_hash,
+              alert: item.alert
+            };
+          } else {
+            nextCache[item.session_id] = {
+              ...prev || {},
+              screen: item.screen ?? prev?.screen ?? "",
+              ansi_screen: item.ansi ? item.ansi_screen ?? prev?.ansi_screen ?? "" : "",
+              ansi: Boolean(item.ansi),
+              screen_hash: item.screen_hash || prev?.screen_hash || "",
+              render_hash: item.render_hash || prev?.render_hash || "",
+              alert: item.alert
+            };
+          }
+        }
+        const nextSessions = state.sessions.map((s) => {
+          const p = patchById.get(s.id);
+          if (!p) return s;
+          const nextState = p.state || s.state;
+          const nextHash = p.screen_hash || s.screen_hash;
+          const nextProg = p.progress || s.progress;
+          if (nextState !== s.state || nextHash !== s.screen_hash || nextProg !== s.progress || p.alert !== s.alert) {
+            sessionsChanged = true;
+            return { ...s, state: nextState, screen_hash: nextHash, progress: nextProg, alert: p.alert ?? s.alert };
+          }
+          return s;
+        });
+        setState(sessionsChanged ? { inspectCache: nextCache, sessions: nextSessions } : { inspectCache: nextCache });
       };
       const refresh = async () => {
         const seq = ++refreshSeq;
@@ -495,11 +557,17 @@ window.__ModuleLoader__.load({
           if (dockMountCount <= 0 || !state.connected) return;
           if (typeof document !== "undefined" && document.hidden) return;
           const spaceList = filterSpaceSessions(state, activeWorkspaceCwd);
-          const selId = getSelectedSessionId(spaceList, activeWorkspaceCwd);
-          const sel = spaceList.find((s) => s.id === selId);
-          if (sel && (sel.state === "working" || sel.state === "starting" || sel.state === "needs_approval")) {
-            void inspectSession(sel.id, 40).catch(() => {
+          if (state.terminalLayout === "grid" && spaceList.length > 0) {
+            const ids = spaceList.slice(0, 8).map((s) => s.id);
+            void inspectBatch(ids, 45, true).catch(() => {
             });
+          } else {
+            const selId = getSelectedSessionId(spaceList, activeWorkspaceCwd);
+            const sel = spaceList.find((s) => s.id === selId);
+            if (sel && (sel.state === "working" || sel.state === "starting" || sel.state === "needs_approval")) {
+              void inspectSession(sel.id, 40).catch(() => {
+              });
+            }
           }
           if (spaceList.some((s) => s.state === "working" || s.state === "starting")) {
             void refresh();
@@ -546,6 +614,7 @@ window.__ModuleLoader__.load({
           setState({ dockVisible: dockMountCount > 0 });
         },
         setShowAllSpaces: (v) => setState({ showAllSpaces: Boolean(v) }),
+        setTerminalLayout: (layout) => setState({ terminalLayout: layout === "grid" ? "grid" : "single" }),
         setLang: (lang) => setState({ lang: lang === "en" ? "en" : "zh" }),
         setDraft: (sessionId, text) => setState({ drafts: { ...state.drafts, [sessionId]: text } }),
         dismissFailed: (sessionId) => setState({ dismissedFailed: { ...state.dismissedFailed, [sessionId]: true } }),
@@ -554,6 +623,7 @@ window.__ModuleLoader__.load({
         showToast,
         refresh,
         inspectSession,
+        inspectBatch,
         approveSession,
         sendInput,
         startWorker,
@@ -793,6 +863,9 @@ window.__ModuleLoader__.load({
         background: var(--dsw-alias-bg-elevated, var(--dsw-alias-bg-surface, #ffffff));
         box-shadow: 0 10px 28px rgba(0,0,0,0.16);
       }
+      body[data-ds-dark-theme] .ab-popover {
+        background: var(--dsw-alias-bg-elevated, #1e293b);
+      }
       .ab-pop-section { display: flex; flex-direction: column; gap: 6px; }
       .ab-pop-label { font-size: 11px; font-weight: 600; color: var(--dsw-alias-text-secondary, #64748b); }
       .ab-divider { height: 1px; background: var(--dsw-alias-border-subtle, rgba(128,128,128,0.18)); }
@@ -835,6 +908,74 @@ window.__ModuleLoader__.load({
       .ab-tool-head {
         display: flex; align-items: center; justify-content: space-between; gap: 8px;
         cursor: pointer; user-select: none;
+      }
+
+      .ab-term-line { display: block; min-height: 1.5em; }
+      .ab-term-dim { opacity: 0.68; }
+      .ab-term-bold { font-weight: 600; }
+      .ab-term-italic { font-style: italic; }
+      .ab-term-underline { text-decoration: underline; }
+      .ab-term-strike { text-decoration: line-through; }
+
+      .ab-seg {
+        display: inline-flex; align-items: center; padding: 2px; border-radius: 7px;
+        border: 1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,0.24));
+        background: var(--dsw-alias-bg-subtle, rgba(128,128,128,0.06));
+      }
+      .ab-seg-btn {
+        border: none; background: transparent; color: var(--dsw-alias-text-secondary, #64748b);
+        height: 22px; padding: 0 8px; border-radius: 5px; font-size: 11px; font-weight: 500;
+        cursor: pointer; white-space: nowrap;
+      }
+      .ab-seg-btn.active {
+        background: var(--dsw-alias-bg-selected, rgba(37,99,235,0.16));
+        color: var(--dsw-alias-text-primary, inherit);
+        box-shadow: inset 0 0 0 1px var(--dsw-alias-accent-border, rgba(37,99,235,0.45));
+        font-weight: 600;
+      }
+
+      .ab-narrow-banner {
+        padding: 6px 10px; border-radius: 7px; font-size: 11px; flex-shrink: 0;
+        border: 1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,0.22));
+        background: var(--dsw-alias-bg-subtle, rgba(128,128,128,0.05));
+        color: var(--dsw-alias-text-secondary, #64748b);
+      }
+
+      .ab-grid-wrap {
+        flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px;
+        padding: 10px 12px; overflow: hidden;
+      }
+      .ab-grid-collapsed {
+        display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex-shrink: 0;
+      }
+      .ab-grid {
+        flex: 1 1 auto; min-height: 0; overflow: auto;
+        display: grid; gap: 10px;
+        grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+        grid-auto-rows: minmax(280px, 1fr);
+      }
+      .ab-grid-cell {
+        display: flex; flex-direction: column; min-width: 0; min-height: 260px;
+        border: 1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,0.22));
+        border-radius: 9px; overflow: hidden;
+        background: var(--dsw-alias-bg-code, rgba(15,23,42,0.04));
+      }
+      .ab-grid-cell.ab-cell-alert {
+        border-color: var(--dsw-alias-warning-border, rgba(245,158,11,0.65));
+      }
+      .ab-grid-cell.ab-cell-failed {
+        border-color: var(--dsw-alias-danger-border, rgba(239,68,68,0.65));
+      }
+      .ab-grid-head {
+        display: flex; align-items: center; justify-content: space-between; gap: 6px;
+        padding: 6px 10px; flex-shrink: 0;
+        border-bottom: 1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,0.16));
+        background: var(--dsw-alias-bg-subtle, rgba(128,128,128,0.04));
+      }
+      .ab-grid-foot {
+        display: flex; align-items: center; gap: 6px; padding: 6px 8px; flex-shrink: 0;
+        border-top: 1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,0.16));
+        background: var(--dsw-alias-bg-surface, transparent);
       }
     `;
 
@@ -1212,19 +1353,533 @@ window.__ModuleLoader__.load({
     }
 
     // src/Workbench.tsx
+    var React7 = __toESM(require("react"), 1);
+
+    // src/TerminalView.tsx
     var React6 = __toESM(require("react"), 1);
+
+    // src/ansi.ts
+    var LIGHT_16 = [
+      "#1e293b",
+      // 0 black
+      "#b91c1c",
+      // 1 red
+      "#15803d",
+      // 2 green
+      "#a16207",
+      // 3 yellow/amber
+      "#1d4ed8",
+      // 4 blue
+      "#7e22ce",
+      // 5 magenta
+      "#0e7490",
+      // 6 cyan
+      "#475569",
+      // 7 white (dim slate on light bg)
+      "#475569",
+      // 8 bright black (gray)
+      "#dc2626",
+      // 9 bright red
+      "#166534",
+      // 10 bright green
+      "#92400e",
+      // 11 bright yellow
+      "#2563eb",
+      // 12 bright blue
+      "#9333ea",
+      // 13 bright magenta
+      "#0369a1",
+      // 14 bright cyan
+      "#0f172a"
+      // 15 bright white (deep ink on light bg)
+    ];
+    var DARK_16 = [
+      "#64748b",
+      // 0 black (visible slate on dark bg)
+      "#f87171",
+      // 1 red
+      "#4ade80",
+      // 2 green
+      "#facc15",
+      // 3 yellow
+      "#60a5fa",
+      // 4 blue
+      "#c084fc",
+      // 5 magenta
+      "#22d3ee",
+      // 6 cyan
+      "#e2e8f0",
+      // 7 white
+      "#94a3b8",
+      // 8 bright black
+      "#fca5a5",
+      // 9 bright red
+      "#86efac",
+      // 10 bright green
+      "#fde047",
+      // 11 bright yellow
+      "#93c5fd",
+      // 12 bright blue
+      "#d8b4fe",
+      // 13 bright magenta
+      "#67e8f9",
+      // 14 bright cyan
+      "#f8fafc"
+      // 15 bright white
+    ];
+    function clampByte(n) {
+      if (!Number.isFinite(n)) return 0;
+      return Math.max(0, Math.min(255, Math.round(n)));
+    }
+    function relativeLuminance(r, g, b) {
+      const lin = (v) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    }
+    function adjustFgForTheme(r, g, b, dark) {
+      const lum = relativeLuminance(r, g, b);
+      if (!dark && lum > 0.42) {
+        const factor = 0.52;
+        return `rgb(${clampByte(r * factor)}, ${clampByte(g * factor)}, ${clampByte(b * factor)})`;
+      }
+      if (dark && lum < 0.08) {
+        return `rgb(${clampByte(r + 110)}, ${clampByte(g + 110)}, ${clampByte(b + 110)})`;
+      }
+      return `rgb(${clampByte(r)}, ${clampByte(g)}, ${clampByte(b)})`;
+    }
+    function color256(idx, dark, isFg) {
+      if (!Number.isFinite(idx) || idx < 0 || idx > 255) return void 0;
+      if (idx < 16) return (dark ? DARK_16 : LIGHT_16)[idx];
+      if (idx >= 232) {
+        const v = 8 + (idx - 232) * 10;
+        return isFg ? adjustFgForTheme(v, v, v, dark) : `rgb(${v}, ${v}, ${v})`;
+      }
+      const n = idx - 16;
+      const rIdx = Math.floor(n / 36);
+      const gIdx = Math.floor(n % 36 / 6);
+      const bIdx = n % 6;
+      const toVal = (c) => c === 0 ? 0 : 55 + c * 40;
+      const r = toVal(rIdx);
+      const g = toVal(gIdx);
+      const b = toVal(bIdx);
+      return isFg ? adjustFgForTheme(r, g, b, dark) : `rgb(${r}, ${g}, ${b})`;
+    }
+    function defaultSgrState() {
+      return {
+        fg: void 0,
+        bg: void 0,
+        bold: false,
+        dim: false,
+        italic: false,
+        underline: false,
+        strike: false,
+        inverse: false
+      };
+    }
+    function applySgrParams(state, rawParams, dark) {
+      if (!rawParams) {
+        Object.assign(state, defaultSgrState());
+        return;
+      }
+      const tokens = rawParams.split(";");
+      const pal = dark ? DARK_16 : LIGHT_16;
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (tok === "") {
+          Object.assign(state, defaultSgrState());
+          continue;
+        }
+        if (tok.includes(":")) {
+          const sub = tok.split(":");
+          const head = Number.parseInt(sub[0], 10);
+          if (head === 4) {
+            const subMode = Number.parseInt(sub[1] || "1", 10);
+            state.underline = subMode !== 0;
+          } else if (head === 38 || head === 48) {
+            const isFg = head === 38;
+            const mode = Number.parseInt(sub[1] || "", 10);
+            let color;
+            if (mode === 5 && sub.length >= 3) {
+              color = color256(Number.parseInt(sub[2], 10), dark, isFg);
+            } else if (mode === 2) {
+              const offset = sub.length >= 6 ? 3 : 2;
+              if (sub.length >= offset + 3) {
+                const r = clampByte(Number.parseInt(sub[offset], 10));
+                const g = clampByte(Number.parseInt(sub[offset + 1], 10));
+                const b = clampByte(Number.parseInt(sub[offset + 2], 10));
+                color = isFg ? adjustFgForTheme(r, g, b, dark) : `rgb(${r}, ${g}, ${b})`;
+              }
+            }
+            if (color) {
+              if (isFg) state.fg = color;
+              else state.bg = color;
+            }
+          }
+          continue;
+        }
+        const code = Number.parseInt(tok, 10);
+        if (!Number.isFinite(code)) continue;
+        switch (code) {
+          case 0:
+            Object.assign(state, defaultSgrState());
+            break;
+          case 1:
+            state.bold = true;
+            break;
+          case 2:
+            state.dim = true;
+            break;
+          case 3:
+            state.italic = true;
+            break;
+          case 4:
+            state.underline = true;
+            break;
+          case 7:
+            state.inverse = true;
+            break;
+          case 9:
+            state.strike = true;
+            break;
+          case 22:
+            state.bold = false;
+            state.dim = false;
+            break;
+          case 23:
+            state.italic = false;
+            break;
+          case 24:
+            state.underline = false;
+            break;
+          case 27:
+            state.inverse = false;
+            break;
+          case 29:
+            state.strike = false;
+            break;
+          case 39:
+            state.fg = void 0;
+            break;
+          case 49:
+            state.bg = void 0;
+            break;
+          case 38:
+          case 48: {
+            const isFg = code === 38;
+            const mode = Number.parseInt(tokens[i + 1] || "", 10);
+            if (mode === 5 && i + 2 < tokens.length) {
+              const c = color256(Number.parseInt(tokens[i + 2], 10), dark, isFg);
+              if (c) {
+                if (isFg) state.fg = c;
+                else state.bg = c;
+              }
+              i += 2;
+            } else if (mode === 2 && i + 4 < tokens.length) {
+              const r = clampByte(Number.parseInt(tokens[i + 2], 10));
+              const g = clampByte(Number.parseInt(tokens[i + 3], 10));
+              const b = clampByte(Number.parseInt(tokens[i + 4], 10));
+              const c = isFg ? adjustFgForTheme(r, g, b, dark) : `rgb(${r}, ${g}, ${b})`;
+              if (isFg) state.fg = c;
+              else state.bg = c;
+              i += 4;
+            }
+            break;
+          }
+          default:
+            if (code >= 30 && code <= 37) state.fg = pal[code - 30];
+            else if (code >= 90 && code <= 97) state.fg = pal[code - 90 + 8];
+            else if (code >= 40 && code <= 47) state.bg = pal[code - 40];
+            else if (code >= 100 && code <= 107) state.bg = pal[code - 100 + 8];
+            break;
+        }
+      }
+    }
+    function makeSpan(text, state, dark) {
+      let fg = state.fg;
+      let bg = state.bg;
+      if (state.inverse) {
+        const defFg = dark ? "#e2e8f0" : "#0f172a";
+        const defBg = dark ? "#0f172a" : "#f8fafc";
+        const nextFg = bg || defBg;
+        const nextBg = fg || defFg;
+        fg = nextFg;
+        bg = nextBg;
+      }
+      const span = { text };
+      if (fg) span.fg = fg;
+      if (bg) span.bg = bg;
+      if (state.bold) span.bold = true;
+      if (state.dim) span.dim = true;
+      if (state.italic) span.italic = true;
+      if (state.underline) span.underline = true;
+      if (state.strike) span.strike = true;
+      return span;
+    }
+    var SGR_REGEX = /\x1b\[([0-9;:]*)m/g;
+    function highlightPlainLine(line, dark) {
+      if (!line) return [{ text: "" }];
+      const pal = dark ? DARK_16 : LIGHT_16;
+      const trimmed = line.trimStart();
+      if (line.startsWith("@@") && line.includes("@@", 2)) {
+        return [{ text: line, fg: pal[6], bold: true }];
+      }
+      if (line.startsWith("+") && !line.startsWith("+++")) {
+        return [{ text: line, fg: pal[2] }];
+      }
+      if (line.startsWith("-") && !line.startsWith("---")) {
+        return [{ text: line, fg: pal[1] }];
+      }
+      if (/^(?:FAIL\b|Error:|error:|panic:|fatal:|✗)/i.test(trimmed)) {
+        return [{ text: line, fg: pal[1], bold: true }];
+      }
+      if (/^(?:PASS\b|ok\s+\S|✓)/.test(trimmed)) {
+        return [{ text: line, fg: pal[2], bold: true }];
+      }
+      if (/^[─━═┄┈\-]{6,}$/.test(trimmed)) {
+        return [{ text: line, dim: true }];
+      }
+      if (/^(?:\$|❯|›|>)\s/.test(trimmed)) {
+        const idx = line.indexOf(trimmed[0]);
+        return [
+          ...idx > 0 ? [{ text: line.slice(0, idx) }] : [],
+          { text: line.slice(idx, idx + 1), fg: pal[4], bold: true },
+          { text: line.slice(idx + 1) }
+        ];
+      }
+      const fileMatch = /([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,6}:\d+)/.exec(line);
+      if (fileMatch && fileMatch.index !== void 0) {
+        const start = fileMatch.index;
+        const end = start + fileMatch[0].length;
+        const out = [];
+        if (start > 0) out.push({ text: line.slice(0, start) });
+        out.push({ text: fileMatch[0], fg: pal[6], underline: true });
+        if (end < line.length) out.push({ text: line.slice(end) });
+        return out;
+      }
+      return [{ text: line }];
+    }
+    function parseANSILines(text, isANSI, dark) {
+      if (!text) return [];
+      const rawLines = text.split("\n");
+      if (!isANSI) {
+        return rawLines.map((line) => highlightPlainLine(line, dark));
+      }
+      const state = defaultSgrState();
+      return rawLines.map((line) => {
+        if (!line) return [{ text: "" }];
+        const spans = [];
+        SGR_REGEX.lastIndex = 0;
+        let lastIndex = 0;
+        let match;
+        while ((match = SGR_REGEX.exec(line)) !== null) {
+          if (match.index > lastIndex) {
+            spans.push(makeSpan(line.slice(lastIndex, match.index), state, dark));
+          }
+          applySgrParams(state, match[1] || "", dark);
+          lastIndex = SGR_REGEX.lastIndex;
+        }
+        if (lastIndex < line.length) {
+          spans.push(makeSpan(line.slice(lastIndex), state, dark));
+        }
+        return spans.length > 0 ? spans : [{ text: "" }];
+      });
+    }
+
+    // src/TerminalView.tsx
+    function readIsDarkTheme() {
+      if (typeof document === "undefined" || !document.body) return false;
+      if (document.body.hasAttribute("data-ds-dark-theme")) return true;
+      const dt = document.documentElement?.getAttribute("data-theme") || document.body.getAttribute("data-theme");
+      if (dt === "dark") return true;
+      if (dt === "light") return false;
+      return Boolean(document.documentElement?.classList?.contains("dark"));
+    }
+    function useDarkTheme() {
+      const [dark, setDark] = React6.useState(() => readIsDarkTheme());
+      React6.useEffect(() => {
+        if (typeof document === "undefined" || !document.body || typeof MutationObserver === "undefined") return;
+        const sync = () => setDark(readIsDarkTheme());
+        sync();
+        const obs = new MutationObserver(sync);
+        obs.observe(document.body, { attributes: true, attributeFilter: ["data-ds-dark-theme", "data-theme", "class"] });
+        if (document.documentElement) {
+          obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "class"] });
+        }
+        return () => obs.disconnect();
+      }, []);
+      return dark;
+    }
+    function renderSpan(span, key) {
+      const classes = [];
+      if (span.bold) classes.push("ab-term-bold");
+      if (span.dim) classes.push("ab-term-dim");
+      if (span.italic) classes.push("ab-term-italic");
+      if (span.underline) classes.push("ab-term-underline");
+      if (span.strike) classes.push("ab-term-strike");
+      const style = span.fg || span.bg ? { color: span.fg, backgroundColor: span.bg } : void 0;
+      if (classes.length === 0 && !style) {
+        return span.text;
+      }
+      return /* @__PURE__ */ React6.createElement("span", { key, className: classes.length > 0 ? classes.join(" ") : void 0, style }, span.text);
+    }
+    function AnsiScreen(props) {
+      const { inspected, zh, compact } = props;
+      const dark = useDarkTheme();
+      const preRef = React6.useRef(null);
+      const stickBottomRef = React6.useRef(true);
+      const isANSI = Boolean(inspected?.ansi && inspected?.ansi_screen);
+      const rawText = isANSI ? inspected?.ansi_screen || "" : inspected?.screen || "";
+      const lines = React6.useMemo(() => parseANSILines(rawText, isANSI, dark), [rawText, isANSI, dark]);
+      React6.useEffect(() => {
+        const el = preRef.current;
+        if (el && stickBottomRef.current) {
+          el.scrollTop = el.scrollHeight;
+        }
+      }, [rawText]);
+      const handleScroll = () => {
+        const el = preRef.current;
+        if (!el) return;
+        stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+      };
+      if (!rawText) {
+        return /* @__PURE__ */ React6.createElement("pre", { ref: preRef, className: `ab-pre${compact ? " compact" : ""}` }, inspected ? zh ? "（当前终端暂无文本输出）" : "(terminal screen is empty)" : zh ? "正在读取实时终端画面…" : "Loading live screen…");
+      }
+      return /* @__PURE__ */ React6.createElement("pre", { ref: preRef, className: `ab-pre${compact ? " compact" : ""}`, onScroll: handleScroll }, lines.map((spans, lineIdx) => /* @__PURE__ */ React6.createElement("span", { key: lineIdx, className: "ab-term-line" }, spans.map((sp, spanIdx) => renderSpan(sp, spanIdx)))));
+    }
+    var MAX_DEFAULT_EXPANDED_PANES = 4;
+    function TerminalGridView(props) {
+      const { sessions, snap, cwd, zh, busy, store, runAction, onFocusSingle } = props;
+      const [pinnedIds, setPinnedIds] = React6.useState([]);
+      const { expanded, collapsed } = React6.useMemo(() => {
+        const pinnedSet = new Set(pinnedIds);
+        const exp = [];
+        const col = [];
+        for (const s of sessions) {
+          const isUrgentOrActive = s.state === "needs_approval" || s.state === "needs_input" || s.state === "failed" || s.state === "working" || s.state === "starting";
+          if (pinnedSet.has(s.id) || exp.length < MAX_DEFAULT_EXPANDED_PANES && (isUrgentOrActive || exp.length < 4)) {
+            exp.push(s);
+          } else {
+            col.push(s);
+          }
+        }
+        return { expanded: exp, collapsed: col };
+      }, [sessions, pinnedIds]);
+      const expandedIdsKey = expanded.map((s) => s.id).join(",");
+      React6.useEffect(() => {
+        if (!expandedIdsKey) return;
+        void store.inspectBatch(expandedIdsKey.split(","), 45, true).catch(() => {
+        });
+      }, [expandedIdsKey, store]);
+      const togglePin = (id) => {
+        setPinnedIds((prev) => prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]);
+      };
+      return /* @__PURE__ */ React6.createElement("div", { className: "ab-grid-wrap" }, collapsed.length > 0 ? /* @__PURE__ */ React6.createElement("div", { className: "ab-grid-collapsed" }, /* @__PURE__ */ React6.createElement("span", { className: "ab-muted", style: { fontSize: "11px" } }, zh ? "已折叠空闲窗格：" : "Collapsed panes:"), collapsed.map((s) => /* @__PURE__ */ React6.createElement(
+        "button",
+        {
+          key: s.id,
+          type: "button",
+          className: "ab-btn sm",
+          title: zh ? "点击展开到并排网格" : "Click to expand in grid",
+          onClick: () => togglePin(s.id)
+        },
+        /* @__PURE__ */ React6.createElement("span", { className: `ab-dot ${s.state}` }),
+        /* @__PURE__ */ React6.createElement("span", null, `${s.worker}@${s.manager}`),
+        /* @__PURE__ */ React6.createElement("span", { className: "ab-muted" }, stateLabel(s.state, zh))
+      ))) : null, /* @__PURE__ */ React6.createElement("div", { className: "ab-grid" }, expanded.map((s) => {
+        const inspected = snap.inspectCache[s.id] || null;
+        const conflict = snap.conflicts[s.id] || null;
+        const draft = snap.drafts[s.id] || "";
+        const effectiveAuthHash = conflict?.screenHash || s.screen_hash || "";
+        const cellAlertClass = s.state === "failed" ? " ab-cell-failed" : s.state === "needs_approval" || s.state === "needs_input" ? " ab-cell-alert" : "";
+        return /* @__PURE__ */ React6.createElement("div", { key: s.id, className: `ab-grid-cell${cellAlertClass}` }, /* @__PURE__ */ React6.createElement("div", { className: "ab-grid-head" }, /* @__PURE__ */ React6.createElement("div", { className: "ab-row ab-grow", style: { minWidth: 0 } }, /* @__PURE__ */ React6.createElement("span", { className: `ab-dot ${s.state}` }), /* @__PURE__ */ React6.createElement("strong", { style: { fontSize: "12px" } }, s.worker), /* @__PURE__ */ React6.createElement("span", { className: "ab-muted", style: { fontSize: "11px" } }, s.manager), /* @__PURE__ */ React6.createElement(
+          "span",
+          {
+            className: `ab-badge${s.state === "needs_approval" || s.state === "needs_input" ? " warn" : s.state === "failed" ? " err" : ""}`
+          },
+          stateLabel(s.state, zh)
+        ), inspected?.ansi ? /* @__PURE__ */ React6.createElement("span", { className: "ab-muted", style: { fontSize: "10px" } }, "ANSI") : null), /* @__PURE__ */ React6.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React6.createElement(
+          "button",
+          {
+            type: "button",
+            className: "ab-btn sm",
+            title: zh ? "切到单窗专注视图" : "Focus single pane",
+            onClick: () => {
+              store.selectSession(s.id, cwd);
+              onFocusSingle(s.id);
+            }
+          },
+          zh ? "聚焦" : "Focus"
+        ), /* @__PURE__ */ React6.createElement(
+          "button",
+          {
+            type: "button",
+            className: "ab-btn sm",
+            title: zh ? "立即刷新该窗格" : "Refresh pane",
+            onClick: () => void runAction(() => store.inspectSession(s.id, 45))
+          },
+          "↻"
+        ))), s.state === "needs_approval" ? /* @__PURE__ */ React6.createElement("div", { style: { padding: "8px 8px 0" } }, /* @__PURE__ */ React6.createElement(
+          WorkbenchApprovalCard,
+          {
+            session: s,
+            conflict,
+            busy,
+            zh,
+            onApprove: (decision, hash) => void runAction(() => store.approveSession(s.id, decision, hash))
+          }
+        )) : null, s.state === "needs_input" && s.alert?.category === "auth_login" ? /* @__PURE__ */ React6.createElement("div", { style: { padding: "8px 8px 0" } }, /* @__PURE__ */ React6.createElement(
+          AuthLoginCard,
+          {
+            session: s,
+            effectiveHash: effectiveAuthHash,
+            busy,
+            zh,
+            store,
+            onCancel: () => void runAction(() => store.approveSession(s.id, "deny", effectiveAuthHash))
+          }
+        )) : null, /* @__PURE__ */ React6.createElement(AnsiScreen, { inspected, zh }), /* @__PURE__ */ React6.createElement("div", { className: "ab-grid-foot" }, /* @__PURE__ */ React6.createElement(
+          "input",
+          {
+            className: "ab-input ab-grow",
+            disabled: s.state === "needs_approval" || s.state === "exited",
+            value: draft,
+            placeholder: s.state === "needs_approval" ? zh ? "请先完成上方授权…" : "Resolve approval above…" : zh ? `向 ${s.worker} 发指令 (Enter)…` : `Send to ${s.worker} (Enter)…`,
+            onChange: (e) => store.setDraft(s.id, e.target.value),
+            onKeyDown: (e) => {
+              if (e.key === "Enter" && !e.shiftKey && draft.trim()) {
+                e.preventDefault();
+                void runAction(() => store.sendInput(s.id, draft));
+              }
+            }
+          }
+        ), /* @__PURE__ */ React6.createElement(
+          "button",
+          {
+            type: "button",
+            className: "ab-btn sm primary",
+            disabled: busy || s.state === "needs_approval" || s.state === "exited" || !draft.trim(),
+            onClick: () => void runAction(() => store.sendInput(s.id, draft))
+          },
+          zh ? "发" : "Send"
+        )));
+      })));
+    }
+
+    // src/Workbench.tsx
     function makeTabTitle(store) {
       return withSpaceContext(function WorkbenchTabTitle(props) {
         const snap = useWorkbench(store);
         const zh = snap.lang === "zh";
-        const spaceSessions = React6.useMemo(
+        const spaceSessions = React7.useMemo(
           () => filterSpaceSessions(snap, props.resolvedCwd),
           [snap, props.resolvedCwd]
         );
         const alertCount = spaceSessions.filter(
           (s) => s.state === "needs_approval" || s.state === "needs_input" || s.state === "failed"
         ).length;
-        return /* @__PURE__ */ React6.createElement("span", { style: { display: "inline-flex", alignItems: "center", gap: "5px" } }, /* @__PURE__ */ React6.createElement("span", null, zh ? "工作台" : "Workbench"), alertCount > 0 ? /* @__PURE__ */ React6.createElement("span", { className: "ab-badge warn" }, String(alertCount)) : null);
+        return /* @__PURE__ */ React7.createElement("span", { style: { display: "inline-flex", alignItems: "center", gap: "5px" } }, /* @__PURE__ */ React7.createElement("span", null, zh ? "工作台" : "Workbench"), alertCount > 0 ? /* @__PURE__ */ React7.createElement("span", { className: "ab-badge warn" }, String(alertCount)) : null);
       });
     }
     function makeWorkbenchBody(store) {
@@ -1234,44 +1889,52 @@ window.__ModuleLoader__.load({
         const sid = props.resolvedSessionId;
         const cwd = props.resolvedCwd;
         const spaceName = baseName(cwd) || (zh ? "当前空间" : "Current space");
-        const [showStart, setShowStart] = React6.useState(false);
-        const [showGear, setShowGear] = React6.useState(false);
-        const [viewMode, setViewMode] = React6.useState("terminal");
-        const [screenLines, setScreenLines] = React6.useState(40);
-        const [confirmStopId, setConfirmStopId] = React6.useState("");
-        const [handoffDraft, setHandoffDraft] = React6.useState("");
-        const [busy, setBusy] = React6.useState(false);
-        const [startWorkerKind, setStartWorkerKind] = React6.useState("codex");
-        const [startPrompt, setStartPrompt] = React6.useState("");
-        const [startManager, setStartManager] = React6.useState("");
-        const [startCwdOverride, setStartCwdOverride] = React6.useState("");
-        const [showStartMore, setShowStartMore] = React6.useState(false);
-        const screenPreRef = React6.useRef(null);
-        React6.useEffect(() => {
+        const [showStart, setShowStart] = React7.useState(false);
+        const [showGear, setShowGear] = React7.useState(false);
+        const [viewMode, setViewMode] = React7.useState("terminal");
+        const [screenLines, setScreenLines] = React7.useState(40);
+        const [confirmStopId, setConfirmStopId] = React7.useState("");
+        const [handoffDraft, setHandoffDraft] = React7.useState("");
+        const [busy, setBusy] = React7.useState(false);
+        const [startWorkerKind, setStartWorkerKind] = React7.useState("codex");
+        const [startPrompt, setStartPrompt] = React7.useState("");
+        const [startManager, setStartManager] = React7.useState("");
+        const [startCwdOverride, setStartCwdOverride] = React7.useState("");
+        const [showStartMore, setShowStartMore] = React7.useState(false);
+        const [containerWidth, setContainerWidth] = React7.useState(0);
+        const wbRef = React7.useRef(null);
+        React7.useEffect(() => {
           store.setActiveSpaceContext(sid, cwd);
         }, [sid, cwd]);
-        React6.useEffect(() => {
+        React7.useEffect(() => {
           store.trackDockMount(true);
           void store.refresh();
           return () => store.trackDockMount(false);
         }, []);
-        const spaceSessions = React6.useMemo(() => filterSpaceSessions(snap, cwd), [snap, cwd]);
+        React7.useEffect(() => {
+          const el = wbRef.current;
+          if (!el) return;
+          const update = () => setContainerWidth(el.clientWidth || 0);
+          update();
+          if (typeof ResizeObserver === "undefined") return;
+          const ro = new ResizeObserver(update);
+          ro.observe(el);
+          return () => ro.disconnect();
+        }, []);
+        const spaceSessions = React7.useMemo(() => filterSpaceSessions(snap, cwd), [snap, cwd]);
         const selectedId = store.getSelectedSessionId(spaceSessions, cwd);
         const selected = spaceSessions.find((s) => s.id === selectedId) || null;
         const inspected = selected ? snap.inspectCache[selected.id] || null : null;
         const conflict = selected ? snap.conflicts[selected.id] || null : null;
         const steerDraft = selected ? snap.drafts[selected.id] || "" : "";
-        React6.useEffect(() => {
-          if (selected?.id) {
+        const isWideForGrid = containerWidth === 0 || containerWidth >= 760;
+        const effectiveGridMode = snap.terminalLayout === "grid" && isWideForGrid && spaceSessions.length > 0;
+        React7.useEffect(() => {
+          if (!effectiveGridMode && selected?.id) {
             void store.inspectSession(selected.id, screenLines).catch(() => {
             });
           }
-        }, [selected?.id, screenLines]);
-        React6.useEffect(() => {
-          if (viewMode === "terminal" && screenPreRef.current) {
-            screenPreRef.current.scrollTop = screenPreRef.current.scrollHeight;
-          }
-        }, [inspected?.screen, viewMode]);
+        }, [selected?.id, screenLines, effectiveGridMode]);
         const runAction = async (fn) => {
           setBusy(true);
           try {
@@ -1301,15 +1964,33 @@ window.__ModuleLoader__.load({
           });
         };
         const effectiveAuthHash = conflict?.screenHash || selected?.screen_hash || "";
-        return /* @__PURE__ */ React6.createElement(
+        return /* @__PURE__ */ React7.createElement(
           "div",
           {
+            ref: wbRef,
             className: "ab-wb",
             onClick: () => {
               if (showGear) setShowGear(false);
             }
           },
-          /* @__PURE__ */ React6.createElement("div", { className: "ab-wb-header" }, /* @__PURE__ */ React6.createElement("div", { className: "ab-space-title ab-grow" }, /* @__PURE__ */ React6.createElement("span", { className: `ab-dot ${snap.connected ? "idle" : "failed"}` }), /* @__PURE__ */ React6.createElement("span", { className: "ab-ellipsis", title: cwd || "" }, snap.showAllSpaces ? zh ? "本机全部空间" : "All spaces" : zh ? `空间：${spaceName}` : `Space: ${spaceName}`), snap.showAllSpaces ? /* @__PURE__ */ React6.createElement("button", { type: "button", className: "ab-btn sm", onClick: () => store.setShowAllSpaces(false) }, zh ? "切回当前空间" : "Back to space") : null), /* @__PURE__ */ React6.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React6.createElement(
+          /* @__PURE__ */ React7.createElement("div", { className: "ab-wb-header" }, /* @__PURE__ */ React7.createElement("div", { className: "ab-space-title ab-grow" }, /* @__PURE__ */ React7.createElement("span", { className: `ab-dot ${snap.connected ? "idle" : "failed"}` }), /* @__PURE__ */ React7.createElement("span", { className: "ab-ellipsis", title: cwd || "" }, snap.showAllSpaces ? zh ? "本机全部空间" : "All spaces" : zh ? `空间：${spaceName}` : `Space: ${spaceName}`), snap.showAllSpaces ? /* @__PURE__ */ React7.createElement("button", { type: "button", className: "ab-btn sm", onClick: () => store.setShowAllSpaces(false) }, zh ? "切回当前空间" : "Back to space") : null), /* @__PURE__ */ React7.createElement("div", { className: "ab-row" }, snap.connected && spaceSessions.length > 0 ? /* @__PURE__ */ React7.createElement("div", { className: "ab-seg", role: "group", "aria-label": zh ? "终端布局切换" : "Terminal layout" }, /* @__PURE__ */ React7.createElement(
+            "button",
+            {
+              type: "button",
+              className: `ab-seg-btn${snap.terminalLayout === "single" ? " active" : ""}`,
+              onClick: () => store.setTerminalLayout("single")
+            },
+            zh ? "单窗" : "Single"
+          ), /* @__PURE__ */ React7.createElement(
+            "button",
+            {
+              type: "button",
+              className: `ab-seg-btn${snap.terminalLayout === "grid" ? " active" : ""}`,
+              title: zh ? "在宽屏或全屏下并排查看全部终端" : "View all terminals side-by-side in wide/fullscreen mode",
+              onClick: () => store.setTerminalLayout("grid")
+            },
+            zh ? "全部并排" : "Grid"
+          )) : null, /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1321,7 +2002,7 @@ window.__ModuleLoader__.load({
               }
             },
             zh ? "+ 新建 Agent" : "+ New Agent"
-          ), /* @__PURE__ */ React6.createElement(
+          ), /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1334,7 +2015,7 @@ window.__ModuleLoader__.load({
             },
             "⚙"
           ))),
-          showGear ? /* @__PURE__ */ React6.createElement("div", { className: "ab-popover", onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React6.createElement("div", { className: "ab-pop-section" }, /* @__PURE__ */ React6.createElement("div", { className: "ab-pop-label" }, zh ? "后台与左侧对话同步方式" : "Background sync with conversation"), /* @__PURE__ */ React6.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React6.createElement(
+          showGear ? /* @__PURE__ */ React7.createElement("div", { className: "ab-popover", onClick: (e) => e.stopPropagation() }, /* @__PURE__ */ React7.createElement("div", { className: "ab-pop-section" }, /* @__PURE__ */ React7.createElement("div", { className: "ab-pop-label" }, zh ? "后台与左侧对话同步方式" : "Background sync with conversation"), /* @__PURE__ */ React7.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1342,7 +2023,7 @@ window.__ModuleLoader__.load({
               onClick: () => void runAction(() => store.setWatch({ mode: "quiet", taskId: "" }))
             },
             zh ? "静默同步" : "Quiet"
-          ), /* @__PURE__ */ React6.createElement(
+          ), /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1350,7 +2031,7 @@ window.__ModuleLoader__.load({
               onClick: () => void runAction(() => store.setWatch({ mode: "active", taskId: selected?.task_id || "" }))
             },
             zh ? "完成自动汇报" : "Auto-report"
-          ), /* @__PURE__ */ React6.createElement(
+          ), /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1358,7 +2039,7 @@ window.__ModuleLoader__.load({
               onClick: () => void runAction(() => store.setWatch({ mode: "off", taskId: "" }))
             },
             zh ? "关闭" : "Off"
-          )), /* @__PURE__ */ React6.createElement("div", { className: "ab-muted", style: { fontSize: "11px" } }, zh ? "静默同步不额外触发回合、不烧 Token；审批永远仅限本人点击。" : "Quiet injects summaries with 0 extra turns; approvals are always user-only.")), /* @__PURE__ */ React6.createElement("div", { className: "ab-divider" }), /* @__PURE__ */ React6.createElement("div", { className: "ab-pop-section" }, /* @__PURE__ */ React6.createElement("div", { className: "ab-pop-label" }, zh ? "跨端交接备注（切换 Codex / Antigravity 用）" : "Cross-agent handoff note"), /* @__PURE__ */ React6.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React6.createElement(
+          )), /* @__PURE__ */ React7.createElement("div", { className: "ab-muted", style: { fontSize: "11px" } }, zh ? "静默同步不额外触发回合、不烧 Token；审批永远仅限本人点击。" : "Quiet injects summaries with 0 extra turns; approvals are always user-only.")), /* @__PURE__ */ React7.createElement("div", { className: "ab-divider" }), /* @__PURE__ */ React7.createElement("div", { className: "ab-pop-section" }, /* @__PURE__ */ React7.createElement("div", { className: "ab-pop-label" }, zh ? "跨端交接备注（切换 Codex / Antigravity 用）" : "Cross-agent handoff note"), /* @__PURE__ */ React7.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React7.createElement(
             "input",
             {
               className: "ab-input ab-grow",
@@ -1366,7 +2047,7 @@ window.__ModuleLoader__.load({
               placeholder: zh ? "写下当前进度…" : "Progress summary…",
               onChange: (e) => setHandoffDraft(e.target.value)
             }
-          ), /* @__PURE__ */ React6.createElement(
+          ), /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1380,7 +2061,7 @@ window.__ModuleLoader__.load({
               })
             },
             zh ? "保存" : "Save"
-          ))), /* @__PURE__ */ React6.createElement("div", { className: "ab-divider" }), /* @__PURE__ */ React6.createElement("div", { className: "ab-between" }, /* @__PURE__ */ React6.createElement("span", { style: { fontSize: "12px" } }, zh ? "临时查看本机全部空间" : "Show all spaces"), /* @__PURE__ */ React6.createElement(
+          ))), /* @__PURE__ */ React7.createElement("div", { className: "ab-divider" }), /* @__PURE__ */ React7.createElement("div", { className: "ab-between" }, /* @__PURE__ */ React7.createElement("span", { style: { fontSize: "12px" } }, zh ? "临时查看本机全部空间" : "Show all spaces"), /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1391,8 +2072,8 @@ window.__ModuleLoader__.load({
               }
             },
             snap.showAllSpaces ? zh ? "已开启" : "On" : zh ? "关闭" : "Off"
-          )), /* @__PURE__ */ React6.createElement("div", { className: "ab-between" }, /* @__PURE__ */ React6.createElement("span", { style: { fontSize: "12px" } }, zh ? "界面语言 / Language" : "Language"), /* @__PURE__ */ React6.createElement("button", { type: "button", className: "ab-btn sm", onClick: () => store.setLang(zh ? "en" : "zh") }, zh ? "切换 English" : "切换中文"))) : null,
-          showStart && snap.connected ? /* @__PURE__ */ React6.createElement("form", { className: "ab-start-panel", onSubmit: (e) => void handleStart(e) }, /* @__PURE__ */ React6.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React6.createElement(
+          )), /* @__PURE__ */ React7.createElement("div", { className: "ab-between" }, /* @__PURE__ */ React7.createElement("span", { style: { fontSize: "12px" } }, zh ? "界面语言 / Language" : "Language"), /* @__PURE__ */ React7.createElement("button", { type: "button", className: "ab-btn sm", onClick: () => store.setLang(zh ? "en" : "zh") }, zh ? "切换 English" : "切换中文"))) : null,
+          showStart && snap.connected ? /* @__PURE__ */ React7.createElement("form", { className: "ab-start-panel", onSubmit: (e) => void handleStart(e) }, /* @__PURE__ */ React7.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React7.createElement(
             "select",
             {
               className: "ab-select",
@@ -1400,10 +2081,10 @@ window.__ModuleLoader__.load({
               value: startWorkerKind,
               onChange: (e) => setStartWorkerKind(e.target.value)
             },
-            /* @__PURE__ */ React6.createElement("option", { value: "codex" }, "Codex"),
-            /* @__PURE__ */ React6.createElement("option", { value: "grok" }, "Grok"),
-            /* @__PURE__ */ React6.createElement("option", { value: "agy" }, "Agy")
-          ), /* @__PURE__ */ React6.createElement("span", { className: "ab-muted ab-ellipsis ab-grow", title: startCwdOverride || cwd }, startCwdOverride || cwd || (zh ? "请填写目录" : "Set directory")), /* @__PURE__ */ React6.createElement("button", { type: "button", className: "ab-btn sm", onClick: () => setShowStartMore((v) => !v) }, showStartMore ? zh ? "收起" : "Less" : zh ? "后端/目录" : "More")), showStartMore ? /* @__PURE__ */ React6.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React6.createElement(
+            /* @__PURE__ */ React7.createElement("option", { value: "codex" }, "Codex"),
+            /* @__PURE__ */ React7.createElement("option", { value: "grok" }, "Grok"),
+            /* @__PURE__ */ React7.createElement("option", { value: "agy" }, "Agy")
+          ), /* @__PURE__ */ React7.createElement("span", { className: "ab-muted ab-ellipsis ab-grow", title: startCwdOverride || cwd }, startCwdOverride || cwd || (zh ? "请填写目录" : "Set directory")), /* @__PURE__ */ React7.createElement("button", { type: "button", className: "ab-btn sm", onClick: () => setShowStartMore((v) => !v) }, showStartMore ? zh ? "收起" : "Less" : zh ? "后端/目录" : "More")), showStartMore ? /* @__PURE__ */ React7.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React7.createElement(
             "select",
             {
               className: "ab-select",
@@ -1411,11 +2092,11 @@ window.__ModuleLoader__.load({
               value: startManager,
               onChange: (e) => setStartManager(e.target.value)
             },
-            /* @__PURE__ */ React6.createElement("option", { value: "" }, zh ? "自动后端" : "Auto"),
-            /* @__PURE__ */ React6.createElement("option", { value: "herdr-core" }, "herdr-core"),
-            /* @__PURE__ */ React6.createElement("option", { value: "herdr" }, "herdr"),
-            /* @__PURE__ */ React6.createElement("option", { value: "rex" }, "rex")
-          ), /* @__PURE__ */ React6.createElement(
+            /* @__PURE__ */ React7.createElement("option", { value: "" }, zh ? "自动后端" : "Auto"),
+            /* @__PURE__ */ React7.createElement("option", { value: "herdr-core" }, "herdr-core"),
+            /* @__PURE__ */ React7.createElement("option", { value: "herdr" }, "herdr"),
+            /* @__PURE__ */ React7.createElement("option", { value: "rex" }, "rex")
+          ), /* @__PURE__ */ React7.createElement(
             "input",
             {
               className: "ab-input ab-grow",
@@ -1423,7 +2104,7 @@ window.__ModuleLoader__.load({
               placeholder: zh ? "工作目录绝对路径" : "Absolute cwd",
               onChange: (e) => setStartCwdOverride(e.target.value)
             }
-          )) : null, /* @__PURE__ */ React6.createElement(
+          )) : null, /* @__PURE__ */ React7.createElement(
             "textarea",
             {
               className: "ab-textarea",
@@ -1432,8 +2113,8 @@ window.__ModuleLoader__.load({
               placeholder: zh ? `在 ${spaceName} 中派发给 ${startWorkerKind} 的任务指令…` : `Instruction for ${startWorkerKind} in ${spaceName}…`,
               onChange: (e) => setStartPrompt(e.target.value)
             }
-          ), /* @__PURE__ */ React6.createElement("div", { className: "ab-between" }, /* @__PURE__ */ React6.createElement("span", { className: "ab-muted", style: { fontSize: "11px" } }, zh ? "启动后自动归入当前工作空间" : "Automatically attached to this space"), /* @__PURE__ */ React6.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React6.createElement("button", { type: "button", className: "ab-btn sm", onClick: () => setShowStart(false) }, zh ? "取消" : "Cancel"), /* @__PURE__ */ React6.createElement("button", { type: "submit", className: "ab-btn sm primary", disabled: busy || !startPrompt.trim() }, zh ? "启动" : "Launch")))) : null,
-          !snap.connected ? /* @__PURE__ */ React6.createElement("div", { className: "ab-empty" }, /* @__PURE__ */ React6.createElement("strong", null, zh ? "本机 agent-bridge daemon 未连接" : "Local agent-bridge daemon offline"), /* @__PURE__ */ React6.createElement("div", { className: "ab-muted" }, zh ? "请先在本机运行 agent-bridge daemon" : "Start agent-bridge daemon locally"), /* @__PURE__ */ React6.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React6.createElement("button", { type: "button", className: "ab-btn primary", onClick: () => void store.refresh() }, zh ? "重试连接" : "Retry"), /* @__PURE__ */ React6.createElement(
+          ), /* @__PURE__ */ React7.createElement("div", { className: "ab-between" }, /* @__PURE__ */ React7.createElement("span", { className: "ab-muted", style: { fontSize: "11px" } }, zh ? "启动后自动归入当前工作空间" : "Automatically attached to this space"), /* @__PURE__ */ React7.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React7.createElement("button", { type: "button", className: "ab-btn sm", onClick: () => setShowStart(false) }, zh ? "取消" : "Cancel"), /* @__PURE__ */ React7.createElement("button", { type: "submit", className: "ab-btn sm primary", disabled: busy || !startPrompt.trim() }, zh ? "启动" : "Launch")))) : null,
+          !snap.connected ? /* @__PURE__ */ React7.createElement("div", { className: "ab-empty" }, /* @__PURE__ */ React7.createElement("strong", null, zh ? "本机 agent-bridge daemon 未连接" : "Local agent-bridge daemon offline"), /* @__PURE__ */ React7.createElement("div", { className: "ab-muted" }, zh ? "请先在本机运行 agent-bridge daemon" : "Start agent-bridge daemon locally"), /* @__PURE__ */ React7.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React7.createElement("button", { type: "button", className: "ab-btn primary", onClick: () => void store.refresh() }, zh ? "重试连接" : "Retry"), /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1445,10 +2126,10 @@ window.__ModuleLoader__.load({
             },
             zh ? "复制命令" : "Copy"
           ))) : null,
-          snap.connected && spaceSessions.length > 0 ? /* @__PURE__ */ React6.createElement("div", { className: "ab-tabbar" }, spaceSessions.map((s) => {
+          snap.connected && spaceSessions.length > 0 && !effectiveGridMode ? /* @__PURE__ */ React7.createElement("div", { className: "ab-tabbar" }, spaceSessions.map((s) => {
             const isSel = selected && selected.id === s.id;
             const shortTitle = s.title && s.title !== s.worker && !s.title.startsWith(`${s.worker} (`) ? s.title.slice(0, 18) : "";
-            return /* @__PURE__ */ React6.createElement(
+            return /* @__PURE__ */ React7.createElement(
               "button",
               {
                 key: s.id,
@@ -1458,14 +2139,27 @@ window.__ModuleLoader__.load({
     ${s.cwd || ""}`,
                 onClick: () => store.selectSession(s.id, cwd)
               },
-              /* @__PURE__ */ React6.createElement("span", { className: `ab-dot ${s.state}` }),
-              /* @__PURE__ */ React6.createElement("span", null, s.worker),
-              shortTitle ? /* @__PURE__ */ React6.createElement("span", { className: "ab-tab-sub" }, `· ${shortTitle}`) : null,
-              /* @__PURE__ */ React6.createElement("span", { className: "ab-tab-sub" }, s.manager)
+              /* @__PURE__ */ React7.createElement("span", { className: `ab-dot ${s.state}` }),
+              /* @__PURE__ */ React7.createElement("span", null, s.worker),
+              shortTitle ? /* @__PURE__ */ React7.createElement("span", { className: "ab-tab-sub" }, `· ${shortTitle}`) : null,
+              /* @__PURE__ */ React7.createElement("span", { className: "ab-tab-sub" }, s.manager)
             );
           })) : null,
-          snap.connected && spaceSessions.length === 0 ? /* @__PURE__ */ React6.createElement("div", { className: "ab-empty" }, /* @__PURE__ */ React6.createElement("div", { style: { fontWeight: 600 } }, zh ? `「${spaceName}」当前没有运行中的工作 Agent` : `No active workers in ${spaceName}`), /* @__PURE__ */ React6.createElement("div", { className: "ab-muted" }, zh ? "你可以直接在左侧让 DeepSeek 派活，或点下方按钮立即拉起一个工作 Agent。" : "Ask DeepSeek on the left to dispatch work, or launch one directly below."), /* @__PURE__ */ React6.createElement("button", { type: "button", className: "ab-btn primary", onClick: () => setShowStart(true) }, zh ? "+ 在当前空间新建 Agent" : "+ Launch Agent here")) : null,
-          snap.connected && selected ? /* @__PURE__ */ React6.createElement(React6.Fragment, null, /* @__PURE__ */ React6.createElement("div", { className: "ab-wb-main" }, selected.state === "needs_approval" ? /* @__PURE__ */ React6.createElement(
+          snap.connected && spaceSessions.length === 0 ? /* @__PURE__ */ React7.createElement("div", { className: "ab-empty" }, /* @__PURE__ */ React7.createElement("div", { style: { fontWeight: 600 } }, zh ? `「${spaceName}」当前没有运行中的工作 Agent` : `No active workers in ${spaceName}`), /* @__PURE__ */ React7.createElement("div", { className: "ab-muted" }, zh ? "你可以直接在左侧让 DeepSeek 派活，或点下方按钮立即拉起一个工作 Agent。" : "Ask DeepSeek on the left to dispatch work, or launch one directly below."), /* @__PURE__ */ React7.createElement("button", { type: "button", className: "ab-btn primary", onClick: () => setShowStart(true) }, zh ? "+ 在当前空间新建 Agent" : "+ Launch Agent here")) : null,
+          snap.connected && effectiveGridMode ? /* @__PURE__ */ React7.createElement(
+            TerminalGridView,
+            {
+              sessions: spaceSessions,
+              snap,
+              cwd,
+              zh,
+              busy,
+              store,
+              runAction,
+              onFocusSingle: () => store.setTerminalLayout("single")
+            }
+          ) : null,
+          snap.connected && selected && !effectiveGridMode ? /* @__PURE__ */ React7.createElement(React7.Fragment, null, /* @__PURE__ */ React7.createElement("div", { className: "ab-wb-main" }, snap.terminalLayout === "grid" && !isWideForGrid ? /* @__PURE__ */ React7.createElement("div", { className: "ab-narrow-banner" }, zh ? "当前栏宽较窄（<760px），已自动回落单窗；拉宽右侧栏或点击右上角全屏即可并排查看全部终端。" : "Pane width <760px — auto-switched to single view. Widen sidebar or expand fullscreen for side-by-side grid.") : null, selected.state === "needs_approval" ? /* @__PURE__ */ React7.createElement(
             WorkbenchApprovalCard,
             {
               session: selected,
@@ -1474,7 +2168,7 @@ window.__ModuleLoader__.load({
               zh,
               onApprove: (decision, hash) => void runAction(() => store.approveSession(selected.id, decision, hash))
             }
-          ) : null, selected.state === "needs_input" && selected.alert?.category === "auth_login" ? /* @__PURE__ */ React6.createElement(
+          ) : null, selected.state === "needs_input" && selected.alert?.category === "auth_login" ? /* @__PURE__ */ React7.createElement(
             AuthLoginCard,
             {
               session: selected,
@@ -1484,13 +2178,13 @@ window.__ModuleLoader__.load({
               store,
               onCancel: () => void runAction(() => store.approveSession(selected.id, "deny", effectiveAuthHash))
             }
-          ) : null, /* @__PURE__ */ React6.createElement("div", { className: "ab-screen-wrap" }, /* @__PURE__ */ React6.createElement("div", { className: "ab-screen-bar" }, /* @__PURE__ */ React6.createElement("div", { className: "ab-row ab-grow" }, /* @__PURE__ */ React6.createElement(
+          ) : null, /* @__PURE__ */ React7.createElement("div", { className: "ab-screen-wrap" }, /* @__PURE__ */ React7.createElement("div", { className: "ab-screen-bar" }, /* @__PURE__ */ React7.createElement("div", { className: "ab-row ab-grow" }, /* @__PURE__ */ React7.createElement(
             "span",
             {
               className: `ab-badge${selected.state === "needs_approval" || selected.state === "needs_input" ? " warn" : selected.state === "failed" ? " err" : ""}`
             },
             stateLabel(selected.state, zh)
-          ), /* @__PURE__ */ React6.createElement("span", { className: "ab-muted ab-ellipsis ab-grow", title: selected.progress || selected.cwd }, selected.progress || selected.cwd || selected.id)), /* @__PURE__ */ React6.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React6.createElement(
+          ), /* @__PURE__ */ React7.createElement("span", { className: "ab-muted ab-ellipsis ab-grow", title: selected.progress || selected.cwd }, selected.progress || selected.cwd || selected.id)), /* @__PURE__ */ React7.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1498,7 +2192,7 @@ window.__ModuleLoader__.load({
               onClick: () => setViewMode("terminal")
             },
             zh ? "实时画面" : "Screen"
-          ), /* @__PURE__ */ React6.createElement(
+          ), /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1506,7 +2200,7 @@ window.__ModuleLoader__.load({
               onClick: () => setViewMode("timeline")
             },
             zh ? "记录" : "Log"
-          ), viewMode === "terminal" ? /* @__PURE__ */ React6.createElement(
+          ), viewMode === "terminal" ? /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1515,7 +2209,7 @@ window.__ModuleLoader__.load({
               onClick: () => setScreenLines((n) => n === 40 ? 120 : 40)
             },
             `${screenLines}${zh ? "行" : "L"}`
-          ) : null, /* @__PURE__ */ React6.createElement(
+          ) : null, /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1524,7 +2218,7 @@ window.__ModuleLoader__.load({
               onClick: () => void runAction(() => store.inspectSession(selected.id, screenLines))
             },
             "↻"
-          ))), viewMode === "terminal" ? /* @__PURE__ */ React6.createElement("pre", { ref: screenPreRef, className: "ab-pre" }, inspected?.screen ? inspected.screen : inspected ? zh ? "（当前终端暂无文本输出）" : "(terminal screen is empty)" : zh ? "正在读取实时终端画面…" : "Loading live screen…") : /* @__PURE__ */ React6.createElement("div", { className: "ab-timeline" }, (inspected?.timeline || []).map((ev) => /* @__PURE__ */ React6.createElement("div", { key: ev.seq, className: "ab-timeline-item" }, /* @__PURE__ */ React6.createElement("span", { className: "ab-muted", style: { flexShrink: 0 } }, relTime(ev.created_at, zh)), /* @__PURE__ */ React6.createElement("span", { className: "ab-grow" }, ev.summary))), (inspected?.timeline || []).length === 0 ? /* @__PURE__ */ React6.createElement("div", { className: "ab-muted" }, zh ? "该窗格为外部原生终端自动纳管，暂无 Bridge 派单记录。" : "Externally discovered terminal — no bridge milestones yet.") : null)), /* @__PURE__ */ React6.createElement("div", { className: "ab-wb-actions" }, /* @__PURE__ */ React6.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React6.createElement(
+          ))), viewMode === "terminal" ? /* @__PURE__ */ React7.createElement(AnsiScreen, { inspected, zh }) : /* @__PURE__ */ React7.createElement("div", { className: "ab-timeline" }, (inspected?.timeline || []).map((ev) => /* @__PURE__ */ React7.createElement("div", { key: ev.seq, className: "ab-timeline-item" }, /* @__PURE__ */ React7.createElement("span", { className: "ab-muted", style: { flexShrink: 0 } }, relTime(ev.created_at, zh)), /* @__PURE__ */ React7.createElement("span", { className: "ab-grow" }, ev.summary))), (inspected?.timeline || []).length === 0 ? /* @__PURE__ */ React7.createElement("div", { className: "ab-muted" }, zh ? "该窗格为外部原生终端自动纳管，暂无 Bridge 派单记录。" : "Externally discovered terminal — no bridge milestones yet.") : null)), /* @__PURE__ */ React7.createElement("div", { className: "ab-wb-actions" }, /* @__PURE__ */ React7.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1534,7 +2228,7 @@ window.__ModuleLoader__.load({
               onClick: () => void runAction(() => store.feedToAgent(selected.id))
             },
             zh ? "交给左侧 DeepSeek 分析" : "Ask DeepSeek"
-          ), selected.attach_cmd ? /* @__PURE__ */ React6.createElement(
+          ), selected.attach_cmd ? /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1546,7 +2240,7 @@ window.__ModuleLoader__.load({
               }
             },
             zh ? "复制接管命令" : "Copy attach"
-          ) : null), confirmStopId === selected.id ? /* @__PURE__ */ React6.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React6.createElement(
+          ) : null), confirmStopId === selected.id ? /* @__PURE__ */ React7.createElement("div", { className: "ab-row" }, /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1558,7 +2252,7 @@ window.__ModuleLoader__.load({
               })
             },
             zh ? "确认停止" : "Confirm stop"
-          ), /* @__PURE__ */ React6.createElement("button", { type: "button", className: "ab-btn", onClick: () => setConfirmStopId("") }, zh ? "取消" : "Cancel")) : /* @__PURE__ */ React6.createElement(
+          ), /* @__PURE__ */ React7.createElement("button", { type: "button", className: "ab-btn", onClick: () => setConfirmStopId("") }, zh ? "取消" : "Cancel")) : /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1567,7 +2261,7 @@ window.__ModuleLoader__.load({
               onClick: () => setConfirmStopId(selected.id)
             },
             zh ? "停止" : "Stop"
-          ))), /* @__PURE__ */ React6.createElement("div", { className: "ab-wb-footer" }, /* @__PURE__ */ React6.createElement(
+          ))), /* @__PURE__ */ React7.createElement("div", { className: "ab-wb-footer" }, /* @__PURE__ */ React7.createElement(
             "input",
             {
               className: "ab-input ab-grow",
@@ -1582,7 +2276,7 @@ window.__ModuleLoader__.load({
                 }
               }
             }
-          ), /* @__PURE__ */ React6.createElement(
+          ), /* @__PURE__ */ React7.createElement(
             "button",
             {
               type: "button",
@@ -1592,7 +2286,7 @@ window.__ModuleLoader__.load({
             },
             zh ? "发送" : "Send"
           ))) : null,
-          snap.toast ? /* @__PURE__ */ React6.createElement("div", { className: `ab-toast${snap.toast.isError ? " err" : ""}` }, snap.toast.text) : null
+          snap.toast ? /* @__PURE__ */ React7.createElement("div", { className: `ab-toast${snap.toast.isError ? " err" : ""}` }, snap.toast.text) : null
         );
       });
     }

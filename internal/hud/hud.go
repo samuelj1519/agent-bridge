@@ -69,12 +69,29 @@ func Mount(mux *http.ServeMux, hub *mcpserver.Hub, bearerToken string) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		var in mcpserver.InspectInput
+		var in struct {
+			mcpserver.InspectInput
+			ANSI bool `json:"ansi,omitempty"`
+		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&in); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
-		out, err := hub.Inspect(r.Context(), in)
+		out, err := hub.InspectScreen(r.Context(), in.InspectInput, in.ANSI)
+		writeJSON(w, out, err)
+	})))
+
+	mux.Handle("/api/inspect/batch", auth(bearerToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var in mcpserver.InspectBatchInput
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&in); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		out, err := hub.InspectBatch(r.Context(), in)
 		writeJSON(w, out, err)
 	})))
 

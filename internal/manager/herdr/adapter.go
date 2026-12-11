@@ -188,6 +188,36 @@ func (a *Adapter) ReadScreen(ctx context.Context, sess manager.Session, lines in
 	}, nil
 }
 
+// ReadScreenANSI fetches recent terminal text with SGR ANSI sequences preserved when supported
+// by herdr (`format: "ansi"`), falling back cleanly to ReadScreen on RPC error.
+func (a *Adapter) ReadScreenANSI(ctx context.Context, sess manager.Session, lines int) (manager.ScreenSnapshot, error) {
+	if lines <= 0 {
+		lines = 40
+	}
+	var res paneReadResult
+	if err := a.call(ctx, sess.Endpoint, "agent.read", map[string]any{
+		"target": sess.NativeID,
+		"source": "recent",
+		"lines":  lines,
+		"format": "ansi",
+	}, &res); err != nil {
+		return a.ReadScreen(ctx, sess, lines)
+	}
+	rawText := res.Text
+	if res.Read != nil && res.Read.Text != "" {
+		rawText = res.Read.Text
+	}
+	cleaned := worker.CleanScreen(rawText, lines)
+	ansiText := worker.SanitizeANSI(rawText, lines)
+	return manager.ScreenSnapshot{
+		Text:       cleaned,
+		ANSIText:   ansiText,
+		ANSI:       true,
+		ScreenHash: manager.HashScreen(cleaned),
+		CapturedAt: time.Now().UTC(),
+	}, nil
+}
+
 // Subscribe streams pane agent status, detection, exit, and close events from Herdr.
 func (a *Adapter) Subscribe(ctx context.Context, ep manager.Endpoint, onEvent func(manager.Event)) error {
 	conn, err := dialUnix(ctx, ep.Address)

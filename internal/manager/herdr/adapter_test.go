@@ -74,11 +74,17 @@ func startFakeHerdr(t *testing.T) (string, func(map[string]any)) {
 				case "agent.start", "agent.prompt", "agent.send_keys":
 					result = map[string]any{"type": "ok"}
 				case "agent.read":
+					params, _ := req.Params.(map[string]any)
+					format, _ := params["format"].(string)
+					text := "Allow tool run?\n› 1. Allow\n  2. Deny"
+					if format == "ansi" {
+						text = "\x1b[1;33mAllow tool run?\x1b[0m\n\x1b[36m› 1. Allow\x1b[0m\n  2. Deny"
+					}
 					result = map[string]any{
 						"type": "pane_read",
 						"read": map[string]any{
 							"pane_id": "w2B:p1",
-							"text":    "Allow tool run?\n› 1. Allow\n  2. Deny",
+							"text":    text,
 						},
 					}
 				case "events.subscribe":
@@ -145,6 +151,13 @@ func TestHerdrAdapterAndSubscribe(t *testing.T) {
 	snap, err := adapter.ReadScreen(ctx, sessions[0], 20)
 	if err != nil || snap.ScreenHash == "" || snap.Text == "" {
 		t.Fatalf("ReadScreen = %+v, err=%v", snap, err)
+	}
+	ansiSnap, err := adapter.ReadScreenANSI(ctx, sessions[0], 20)
+	if err != nil || !ansiSnap.ANSI || ansiSnap.ANSIText == "" {
+		t.Fatalf("ReadScreenANSI = %+v, err=%v", ansiSnap, err)
+	}
+	if ansiSnap.Text != snap.Text || ansiSnap.ScreenHash != snap.ScreenHash {
+		t.Fatalf("ReadScreenANSI parity mismatch: ansi=(%q,%s) plain=(%q,%s)", ansiSnap.Text, ansiSnap.ScreenHash, snap.Text, snap.ScreenHash)
 	}
 	if err := adapter.SendInput(ctx, sessions[0], "hello"); err != nil {
 		t.Fatalf("SendInput: %v", err)

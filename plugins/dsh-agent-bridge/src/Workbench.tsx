@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { AuthLoginCard, WorkbenchApprovalCard } from './ApprovalCard.tsx';
 import { useWorkbench, withSpaceContext } from './store.ts';
+import { AnsiScreen, TerminalGridView } from './TerminalView.tsx';
 import type { ResolvedSpaceProps, WorkbenchStore } from './types.ts';
 import { baseName, copyText, filterSpaceSessions, relTime, stateLabel } from './utils.ts';
 
@@ -48,8 +49,9 @@ export function makeWorkbenchBody(store: WorkbenchStore) {
     const [startManager, setStartManager] = React.useState('');
     const [startCwdOverride, setStartCwdOverride] = React.useState('');
     const [showStartMore, setShowStartMore] = React.useState(false);
+    const [containerWidth, setContainerWidth] = React.useState(0);
 
-    const screenPreRef = React.useRef<HTMLPreElement | null>(null);
+    const wbRef = React.useRef<HTMLDivElement | null>(null);
 
     React.useEffect(() => {
       store.setActiveSpaceContext(sid, cwd);
@@ -61,6 +63,17 @@ export function makeWorkbenchBody(store: WorkbenchStore) {
       return () => store.trackDockMount(false);
     }, []);
 
+    React.useEffect(() => {
+      const el = wbRef.current;
+      if (!el) return;
+      const update = () => setContainerWidth(el.clientWidth || 0);
+      update();
+      if (typeof ResizeObserver === 'undefined') return;
+      const ro = new ResizeObserver(update);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, []);
+
     const spaceSessions = React.useMemo(() => filterSpaceSessions(snap, cwd), [snap, cwd]);
     const selectedId = store.getSelectedSessionId(spaceSessions, cwd);
     const selected = spaceSessions.find((s) => s.id === selectedId) || null;
@@ -68,19 +81,15 @@ export function makeWorkbenchBody(store: WorkbenchStore) {
     const conflict = selected ? snap.conflicts[selected.id] || null : null;
     const steerDraft = selected ? snap.drafts[selected.id] || '' : '';
 
-    // Fetch fresh screen whenever selected session changes.
+    const isWideForGrid = containerWidth === 0 || containerWidth >= 760;
+    const effectiveGridMode = snap.terminalLayout === 'grid' && isWideForGrid && spaceSessions.length > 0;
+
+    // Fetch fresh screen whenever selected session changes in single-pane mode.
     React.useEffect(() => {
-      if (selected?.id) {
+      if (!effectiveGridMode && selected?.id) {
         void store.inspectSession(selected.id, screenLines).catch(() => {});
       }
-    }, [selected?.id, screenLines]);
-
-    // Keep terminal output scrolled to latest line on update.
-    React.useEffect(() => {
-      if (viewMode === 'terminal' && screenPreRef.current) {
-        screenPreRef.current.scrollTop = screenPreRef.current.scrollHeight;
-      }
-    }, [inspected?.screen, viewMode]);
+    }, [selected?.id, screenLines, effectiveGridMode]);
 
     const runAction = async (fn: () => Promise<unknown>) => {
       setBusy(true);
@@ -116,6 +125,7 @@ export function makeWorkbenchBody(store: WorkbenchStore) {
 
     return (
       <div
+        ref={wbRef}
         className="ab-wb"
         onClick={() => {
           if (showGear) setShowGear(false);
@@ -141,6 +151,25 @@ export function makeWorkbenchBody(store: WorkbenchStore) {
             ) : null}
           </div>
           <div className="ab-row">
+            {snap.connected && spaceSessions.length > 0 ? (
+              <div className="ab-seg" role="group" aria-label={zh ? '终端布局切换' : 'Terminal layout'}>
+                <button
+                  type="button"
+                  className={`ab-seg-btn${snap.terminalLayout === 'single' ? ' active' : ''}`}
+                  onClick={() => store.setTerminalLayout('single')}
+                >
+                  {zh ? '单窗' : 'Single'}
+                </button>
+                <button
+                  type="button"
+                  className={`ab-seg-btn${snap.terminalLayout === 'grid' ? ' active' : ''}`}
+                  title={zh ? '在宽屏或全屏下并排查看全部终端' : 'View all terminals side-by-side in wide/fullscreen mode'}
+                  onClick={() => store.setTerminalLayout('grid')}
+                >
+                  {zh ? '全部并排' : 'Grid'}
+                </button>
+              </div>
+            ) : null}
             <button
               type="button"
               className={`ab-btn sm${showStart ? ' active' : ' primary'}`}
@@ -353,8 +382,8 @@ export function makeWorkbenchBody(store: WorkbenchStore) {
           </div>
         ) : null}
 
-        {/* Horizontal Agent Tab Bar (Herdr-style clean Space tabs) */}
-        {snap.connected && spaceSessions.length > 0 ? (
+        {/* Horizontal Agent Tab Bar (hidden when expanded into multi-pane Grid) */}
+        {snap.connected && spaceSessions.length > 0 && !effectiveGridMode ? (
           <div className="ab-tabbar">
             {spaceSessions.map((s) => {
               const isSel = selected && selected.id === s.id;
@@ -397,10 +426,31 @@ export function makeWorkbenchBody(store: WorkbenchStore) {
           </div>
         ) : null}
 
-        {/* Main 80% Live Content Area for Selected Worker */}
-        {snap.connected && selected ? (
+        {/* Multi-Pane Side-by-Side Grid View (when wide >= 760px) */}
+        {snap.connected && effectiveGridMode ? (
+          <TerminalGridView
+            sessions={spaceSessions}
+            snap={snap}
+            cwd={cwd}
+            zh={zh}
+            busy={busy}
+            store={store}
+            runAction={runAction}
+            onFocusSingle={() => store.setTerminalLayout('single')}
+          />
+        ) : null}
+
+        {/* Main 80% Live Content Area for Selected Worker (single-pane or narrow auto-fallback) */}
+        {snap.connected && selected && !effectiveGridMode ? (
           <>
             <div className="ab-wb-main">
+              {snap.terminalLayout === 'grid' && !isWideForGrid ? (
+                <div className="ab-narrow-banner">
+                  {zh
+                    ? '当前栏宽较窄（<760px），已自动回落单窗；拉宽右侧栏或点击右上角全屏即可并排查看全部终端。'
+                    : 'Pane width <760px — auto-switched to single view. Widen sidebar or expand fullscreen for side-by-side grid.'}
+                </div>
+              ) : null}
               {selected.state === 'needs_approval' ? (
                 <WorkbenchApprovalCard
                   session={selected}
@@ -478,17 +528,7 @@ export function makeWorkbenchBody(store: WorkbenchStore) {
                 </div>
 
                 {viewMode === 'terminal' ? (
-                  <pre ref={screenPreRef} className="ab-pre">
-                    {inspected?.screen
-                      ? inspected.screen
-                      : inspected
-                        ? zh
-                          ? '（当前终端暂无文本输出）'
-                          : '(terminal screen is empty)'
-                        : zh
-                          ? '正在读取实时终端画面…'
-                          : 'Loading live screen…'}
-                  </pre>
+                  <AnsiScreen inspected={inspected} zh={zh} />
                 ) : (
                   <div className="ab-timeline">
                     {(inspected?.timeline || []).map((ev) => (

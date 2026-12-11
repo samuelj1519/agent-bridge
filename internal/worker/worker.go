@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/samuelj1519/agent-bridge/internal/manager"
 )
@@ -253,15 +254,23 @@ func DetectFromCommand(argv []string) string {
 }
 
 var (
+	dcsPattern = regexp.MustCompile(`\x1b[PX^_][^\x1b]*(?:\x1b\\|\x07)`)
 	oscPattern = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
-	csiPattern = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	csiPattern = regexp.MustCompile(`\x1b\[[0-9:;<=>?]*[ -/]*[@-~]`)
+	sgrPattern = regexp.MustCompile(`^\x1b\[[0-9;:]*m$`)
 	escPattern = regexp.MustCompile(`\x1b[@-Z\\-_]`)
+)
+
+const (
+	maxANSILineBytes  = 4 * 1024
+	maxANSITotalBytes = 128 * 1024
 )
 
 // CleanScreen strips ANSI escape sequences, normalizes carriage-return overwrites,
 // collapses excess blank lines, and returns at most the last maxLines non-noisy lines.
 func CleanScreen(raw string, maxLines int) string {
-	s := oscPattern.ReplaceAllString(raw, "")
+	s := dcsPattern.ReplaceAllString(raw, "")
+	s = oscPattern.ReplaceAllString(s, "")
 	s = csiPattern.ReplaceAllString(s, "")
 	s = escPattern.ReplaceAllString(s, "")
 	s = strings.ReplaceAll(s, "\r\n", "\n")
@@ -292,6 +301,250 @@ func CleanScreen(raw string, maxLines int) string {
 		cleaned = cleaned[len(cleaned)-maxLines:]
 	}
 	return strings.Join(cleaned, "\n")
+}
+
+// SanitizeANSI preserves valid SGR color/style sequences (ESC[[0-9;:]*m), strips all
+// other escape/control sequences (OSC, DCS/APC/PM/SOS, non-SGR CSI, BEL, NUL), normalizes
+// carriage-return overwrites with SGR continuity, slices the last maxLines lines, and caps
+// per-line (4 KiB) and total (128 KiB) output strictly on UTF-8 rune and SGR boundaries.
+func SanitizeANSI(raw string, maxLines int) string {
+	// 1. Strip dangerous multi-byte escape strings first.
+	s := dcsPattern.ReplaceAllString(raw, "")
+	s = oscPattern.ReplaceAllString(s, "")
+	// Keep only valid SGR CSI sequences; strip all other CSI sequences (cursor move, erase, etc.).
+	s = csiPattern.ReplaceAllStringFunc(s, func(seq string) string {
+		if sgrPattern.MatchString(seq) {
+			return seq
+		}
+		return ""
+	})
+	s = escPattern.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = stripUnsafeControls(s)
+
+	rawLines := strings.Split(s, "\n")
+	type ansiLine struct {
+		text      string
+		plain     string
+		sgrBefore string
+	}
+	kept := make([]ansiLine, 0, len(rawLines))
+	activeSGR := ""
+	prevBlank := false
+
+	for _, line := range rawLines {
+		sgrAtStart := activeSGR
+		line = strings.TrimRight(line, "\r")
+		if idx := strings.LastIndexByte(line, '\r'); idx >= 0 {
+			// Track SGR opened before the final \r so carriage-return redraws retain color.
+			sgrAtStart = foldSGR(sgrAtStart, line[:idx])
+			line = line[idx+1:]
+		}
+		activeSGR = foldSGR(sgrAtStart, line)
+		plain := strings.TrimRight(csiPattern.ReplaceAllString(line, ""), " \t")
+		if plain == "" {
+			if prevBlank || len(kept) == 0 {
+				continue
+			}
+			prevBlank = true
+			kept = append(kept, ansiLine{text: "", plain: "", sgrBefore: sgrAtStart})
+			continue
+		}
+		prevBlank = false
+		trimmed := trimTrailingSpacesPreserveSGR(line)
+		kept = append(kept, ansiLine{text: trimmed, plain: plain, sgrBefore: sgrAtStart})
+	}
+	for len(kept) > 0 && kept[len(kept)-1].plain == "" {
+		kept = kept[:len(kept)-1]
+	}
+	if maxLines > 0 && len(kept) > maxLines {
+		kept = kept[len(kept)-maxLines:]
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	totalTruncated := false
+	for i, item := range kept {
+		lineText := item.text
+		if i == 0 && item.sgrBefore != "" && lineText != "" {
+			lineText = item.sgrBefore + lineText
+		}
+		lineText, lineCut := truncateANSISafe(lineText, maxANSILineBytes)
+		if lineCut {
+			lineText += "\x1b[0m"
+		}
+		need := len(lineText)
+		if i > 0 {
+			need++ // newline
+		}
+		if b.Len()+need > maxANSITotalBytes {
+			// Fit whatever whole runes/SGR tokens remain from this line.
+			rem := maxANSITotalBytes - b.Len()
+			if i > 0 {
+				if rem <= 1 {
+					totalTruncated = true
+					break
+				}
+				b.WriteByte('\n')
+				rem--
+			}
+			partial, _ := truncateANSISafe(lineText, rem)
+			b.WriteString(partial)
+			totalTruncated = true
+			break
+		}
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(lineText)
+	}
+	if totalTruncated {
+		b.WriteString("\x1b[0m")
+	}
+	return b.String()
+}
+
+func stripUnsafeControls(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c == 0x1b {
+			// Keep only valid SGR sequences; drop lone ESC bytes.
+			if m := csiPattern.FindStringIndex(s[i:]); m != nil && m[0] == 0 && sgrPattern.MatchString(s[i:i+m[1]]) {
+				b.WriteString(s[i : i+m[1]])
+				i += m[1]
+				continue
+			}
+			i++
+			continue
+		}
+		if c < 0x20 && c != '\n' && c != '\r' && c != '\t' {
+			i++
+			continue
+		}
+		if c == 0x7f {
+			i++
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		if size <= 0 {
+			size = 1
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+	return b.String()
+}
+
+func isPureSGRReset(seq string) bool {
+	if seq == "\x1b[m" || seq == "\x1b[0m" {
+		return true
+	}
+	inner := seq[2 : len(seq)-1]
+	for _, p := range strings.Split(inner, ";") {
+		if p != "" && p != "0" {
+			return false
+		}
+	}
+	return true
+}
+
+func hasSGRReset(seq string) bool {
+	if seq == "\x1b[m" || seq == "\x1b[0m" {
+		return true
+	}
+	inner := seq[2 : len(seq)-1]
+	for _, p := range strings.Split(inner, ";") {
+		if p == "" || p == "0" {
+			return true
+		}
+	}
+	return false
+}
+
+func foldSGR(active, segment string) string {
+	matches := csiPattern.FindAllString(segment, -1)
+	if len(matches) == 0 {
+		return active
+	}
+	cur := active
+	for _, seq := range matches {
+		if !sgrPattern.MatchString(seq) {
+			continue
+		}
+		if isPureSGRReset(seq) {
+			cur = ""
+			continue
+		}
+		if hasSGRReset(seq) {
+			cur = seq
+			continue
+		}
+		// Keep bounded active prefix to avoid unbounded growth on noisy streams.
+		if len(cur)+len(seq) > 256 {
+			cur = seq
+		} else {
+			cur += seq
+		}
+	}
+	return cur
+}
+
+func trimTrailingSpacesPreserveSGR(line string) string {
+	// Trim trailing spaces/tabs while keeping any trailing SGR reset intact.
+	trailingSGR := ""
+	cur := line
+	for {
+		if m := csiPattern.FindStringIndex(cur); m != nil {
+			// Check if cur ends with an SGR sequence.
+			all := csiPattern.FindAllStringIndex(cur, -1)
+			last := all[len(all)-1]
+			if last[1] == len(cur) {
+				trailingSGR = cur[last[0]:last[1]] + trailingSGR
+				cur = cur[:last[0]]
+				continue
+			}
+		}
+		trimmed := strings.TrimRight(cur, " \t")
+		if len(trimmed) == len(cur) {
+			break
+		}
+		cur = trimmed
+	}
+	return cur + trailingSGR
+}
+
+func truncateANSISafe(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 {
+		return "", len(s) > 0
+	}
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	i := 0
+	for i < len(s) {
+		if s[i] == 0x1b {
+			if m := csiPattern.FindStringIndex(s[i:]); m != nil && m[0] == 0 {
+				if i+m[1] > maxBytes {
+					return s[:i], true
+				}
+				i += m[1]
+				continue
+			}
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		if size <= 0 {
+			size = 1
+		}
+		if i+size > maxBytes {
+			return s[:i], true
+		}
+		i += size
+	}
+	return s, false
 }
 
 // TailLines returns at most the last n lines of text.

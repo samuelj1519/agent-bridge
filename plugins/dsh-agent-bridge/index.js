@@ -714,6 +714,7 @@ export function apply(ctx, config = {}) {
               {
                 session_id: body.session_id || body.sessionId,
                 lines: body.lines || 40,
+                ansi: Boolean(body.ansi),
                 handoff_note: body.handoff_note || body.handoffNote || '',
                 task_status: body.task_status || body.taskStatus || '',
                 user_agent: 'dsh',
@@ -724,6 +725,29 @@ export function apply(ctx, config = {}) {
             );
             if (out?.session?.id && out?.screen_hash) {
               observedHashes.set(out.session.id, out.screen_hash);
+            }
+            return { ok: true, value: out };
+          }
+          case 'agentBridge/inspectBatch': {
+            const sessionIds = Array.isArray(body.session_ids || body.sessionIds)
+              ? (body.session_ids || body.sessionIds).map((id) => String(id))
+              : [];
+            const knownHashes = body.known_hashes || body.knownHashes || {};
+            const out = await bridge.request(
+              'POST',
+              '/api/inspect/batch',
+              {
+                session_ids: sessionIds,
+                lines: body.lines || 45,
+                ansi: body.ansi !== false,
+                known_hashes: knownHashes,
+              },
+              signal,
+            );
+            for (const item of out?.items ?? []) {
+              if (item?.session_id && item?.screen_hash) {
+                observedHashes.set(item.session_id, item.screen_hash);
+              }
             }
             return { ok: true, value: out };
           }
