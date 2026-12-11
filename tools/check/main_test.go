@@ -109,3 +109,60 @@ func writeCheckFile(t *testing.T, root, name, data string) {
 		t.Fatal(err)
 	}
 }
+
+func TestParseTestGuardBase(t *testing.T) {
+	got, err := parseTestGuardBase([]string{"--base", "main"})
+	if err != nil || got != "main" {
+		t.Fatalf("parseTestGuardBase(--base main) = %q, %v; want main, nil", got, err)
+	}
+	got, err = parseTestGuardBase([]string{"--base=abc123"})
+	if err != nil || got != "abc123" {
+		t.Fatalf("parseTestGuardBase(--base=abc123) = %q, %v; want abc123, nil", got, err)
+	}
+	if _, err := parseTestGuardBase(nil); err == nil {
+		t.Fatal("expected error for missing --base")
+	}
+}
+
+func TestAnalyzeTestDiff(t *testing.T) {
+	t.Run("allows additive tests alongside source edits", func(t *testing.T) {
+		nameStatus := "M\tinternal/store/store.go\nM\tinternal/store/store_test.go\n"
+		patch := strings.Join([]string{
+			"diff --git a/internal/store/store_test.go b/internal/store/store_test.go",
+			"--- a/internal/store/store_test.go",
+			"+++ b/internal/store/store_test.go",
+			"@@ -10,0 +11,4 @@",
+			"+func TestNewBehavior(t *testing.T) {",
+			"+    if false { t.Fatal(\"boom\") }",
+			"+}",
+		}, "\n")
+		if got := analyzeTestDiff(nameStatus, patch); len(got) != 0 {
+			t.Fatalf("analyzeTestDiff() = %v, want empty", got)
+		}
+	})
+
+	t.Run("flags deleted test files, skips, dropped cases, and source+assertion edits", func(t *testing.T) {
+		nameStatus := "D\tinternal/foo/foo_test.go\nM\tinternal/bar/bar.go\nM\tinternal/bar/bar_test.go\n"
+		patch := strings.Join([]string{
+			"diff --git a/internal/bar/bar_test.go b/internal/bar/bar_test.go",
+			"--- a/internal/bar/bar_test.go",
+			"+++ b/internal/bar/bar_test.go",
+			"@@ -1,5 +1,3 @@",
+			"-func TestOld(t *testing.T) {",
+			"-    t.Fatalf(\"old check\")",
+			"+func TestKept(t *testing.T) {",
+			"+    t.Skip(\"flaky\")",
+		}, "\n")
+		got := strings.Join(analyzeTestDiff(nameStatus, patch), "\n")
+		for _, want := range []string{
+			"deleted-test-file: internal/foo/foo_test.go",
+			"new-skip-or-only: internal/bar/bar_test.go",
+			"weakened-assertions: internal/bar/bar_test.go",
+			"source-and-assertion: internal/bar/bar_test.go",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("analyzeTestDiff() missing %q in:\n%s", want, got)
+			}
+		}
+	})
+}

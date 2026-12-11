@@ -175,7 +175,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // src/store.ts
+    // src/storeCore.ts
     function createWorkbenchStore(ctx) {
       let state = {
         connected: false,
@@ -231,6 +231,7 @@ window.__ModuleLoader__.load({
           toastTimer = null;
           setState({ toast: null });
         }, isError ? 4200 : 2600);
+        toastTimer?.unref?.();
       };
       const rpc = async (endpoint, payload = {}) => {
         const doFetch = globalThis.__DSH_TRANSPORT__?.fetch ?? globalThis.fetch.bind(globalThis);
@@ -750,6 +751,8 @@ window.__ModuleLoader__.load({
         startStreaming
       };
     }
+
+    // src/store.ts
     function useWorkbench(store) {
       const [snap, setSnap] = React.useState(() => store.getSnapshot());
       React.useEffect(() => {

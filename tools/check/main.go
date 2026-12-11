@@ -43,6 +43,12 @@ func runTool(envVar, module string, args ...string) error {
 }
 
 func check(args []string) error {
+	if len(args) > 0 && args[0] == "test-guard" {
+		if _, err := os.Stat("go.mod"); err != nil {
+			return fmt.Errorf("run from the module root: %w", err)
+		}
+		return runTestGuard(args[1:])
+	}
 	mode, err := checkMode(args)
 	if err != nil {
 		return err

@@ -40,6 +40,39 @@ jobs:
       - run: npm --prefix plugins/dsh-agent-bridge run typecheck
       - run: npm --prefix plugins/dsh-agent-bridge run check:build
       - run: npm --prefix plugins/dsh-agent-bridge test
+  test-guard:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Enforce test-protection guard
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          BASE_REF="$PUSH_BEFORE_SHA"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            BASE_REF="$PR_BASE_SHA"
+          elif [ -z "$BASE_REF" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ]; then
+            BASE_REF="$(git rev-parse HEAD~1 2>/dev/null || true)"
+          fi
+          if [ -z "$BASE_REF" ]; then
+            echo "No parent commit available for test-guard."
+            exit 0
+          fi
+          if command -v dn >/dev/null 2>&1; then
+            dn guard tests --base "$BASE_REF"
+          else
+            go run ./tools/check test-guard --base "$BASE_REF"
+          fi
   vuln:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest

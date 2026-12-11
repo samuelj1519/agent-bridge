@@ -1,11 +1,27 @@
 #!/bin/sh
-set -eu
-
-unformatted=$(find . \( -path './.*' -o -path './artifacts' -o -path './vendor' -o -name 'node_modules' \) -prune -o -name '*.go' -exec gofmt -l {} +)
-if [ -n "$unformatted" ]; then
-  echo "Unformatted Go files (run 'go run ./tools/check fmt'):" >&2
-  echo "$unformatted" >&2
-  exit 1
+# devnorm-managed-hook
+set -e
+if command -v dn >/dev/null 2>&1; then
+  DN_BIN="$(command -v dn)"
+elif [ -x "$HOME/.local/bin/dn" ]; then
+  DN_BIN="$HOME/.local/bin/dn"
+elif [ -x "$HOME/.agents/skills/devnorm/bin/dn" ]; then
+  DN_BIN="$HOME/.agents/skills/devnorm/bin/dn"
+else
+  echo "pre-commit: dn not found; falling back to 'go run ./tools/check'" >&2
+  exec go run ./tools/check
 fi
 
-GOWORK=off go vet ./...
+if head -n 1 "$DN_BIN" 2>/dev/null | grep -q "bun"; then
+  if command -v bun >/dev/null 2>&1; then
+    BUN_BIN="$(command -v bun)"
+  elif [ -x "$HOME/.bun/bin/bun" ]; then
+    BUN_BIN="$HOME/.bun/bin/bun"
+  else
+    echo "pre-commit: bun runtime not found for dn; falling back to 'go run ./tools/check'" >&2
+    exec go run ./tools/check
+  fi
+  exec "$BUN_BIN" --no-install "$DN_BIN" gate commit
+fi
+
+exec "$DN_BIN" gate commit

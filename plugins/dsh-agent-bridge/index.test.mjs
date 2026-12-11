@@ -505,3 +505,133 @@ test('host-rpc.js spaceGit fails closed on traversal, symlink escape, missing se
 
   watch.dispose();
 });
+
+test('createWorkbenchStore handles refresh, TOCTOU conflict/approval, inspectBatch caching, spaceFeed dedup, and sendInput', async () => {
+  const { createWorkbenchStore } = await import('./src/storeCore.ts');
+
+  const rpcLog = [];
+  let statusPayload = {
+    managers: ['herdr'],
+    tasks: [{ id: 't-1', title: 'Task 1', status: 'active' }],
+    sessions: [
+      { id: 's-idle', worker: 'codex', manager: 'herdr', state: 'idle', cwd: '/repo/app', updated_at: 10 },
+      { id: 's-apr', worker: 'agy', manager: 'herdr', state: 'needs_approval', cwd: '/repo/app', screen_hash: 'h1', updated_at: 5 },
+    ],
+    watch: { mode: 'quiet', taskId: '', activeTasks: {}, autoWakeCount: 0, maxAutoWakeups: 3 },
+    space: { ownedSessionIds: ['s-apr'], ownedTaskIds: ['t-1'] },
+  };
+  let approveMode = 'conflict';
+  let feedCalls = 0;
+
+  const prevTransport = globalThis.__DSH_TRANSPORT__;
+  globalThis.__DSH_TRANSPORT__ = {
+    fetch: async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      rpcLog.push(body);
+      const { method, payload } = body;
+      const okJson = (value) => ({ ok: true, status: 200, json: async () => ({ ok: true, value }) });
+      const errJson = (error) => ({ ok: true, status: 200, json: async () => ({ ok: false, error }) });
+
+      if (method === 'agentBridge/status') return okJson(statusPayload);
+      if (method === 'agentBridge/inspect') return okJson({ screen: 'ok', ansi_screen: 'ok', ansi: true, screen_hash: 'h2', render_hash: 'r2' });
+      if (method === 'agentBridge/approve') {
+        if (approveMode === 'conflict') {
+          return errJson({
+            message: 'screen changed',
+            code: 'agent-bridge/conflict',
+            details: { data: { fresh_screen: 'Allow rm?', screen_hash: 'h-fresh', attach_cmd: 'herdr attach' } },
+          });
+        }
+        statusPayload = {
+          ...statusPayload,
+          sessions: statusPayload.sessions.map((s) => (s.id === payload.sessionId ? { ...s, state: 'working', screen_hash: '' } : s)),
+        };
+        return okJson({ approved: true });
+      }
+      if (method === 'agentBridge/inspectBatch') {
+        if (payload.known_hashes?.['s-apr'] === 'r-1') {
+          return okJson({ items: [{ session_id: 's-apr', unchanged: true, screen_hash: 'h-1', render_hash: 'r-1', state: 'working', progress: 'running tests' }] });
+        }
+        return okJson({
+          items: [{ session_id: 's-apr', ansi: true, screen: 'plain', ansi_screen: '\x1b[32mok\x1b[0m', screen_hash: 'h-1', render_hash: 'r-1', state: 'working' }],
+        });
+      }
+      if (method === 'agentBridge/spaceFeed') {
+        feedCalls++;
+        if (payload.cwd === '/repo/other') {
+          return okJson({ items: [{ seq: 9, kind: 'event', text: 'other' }], max_seq: 9 });
+        }
+        if (feedCalls === 1) {
+          return okJson({ items: [{ seq: 1, kind: 'event', text: 'first' }], max_seq: 1 });
+        }
+        return okJson({ items: [{ seq: 1, kind: 'event', text: 'dup' }, { seq: 2, kind: 'event', text: 'second' }], max_seq: 2 });
+      }
+      if (method === 'agentBridge/send') return okJson({ sent: true });
+      return okJson({});
+    },
+  };
+
+  try {
+    const store = createWorkbenchStore({});
+    let notifications = 0;
+    const unsub = store.subscribe(() => { notifications++; });
+
+    await store.refresh();
+    let snap = store.getSnapshot();
+    assert.equal(snap.connected, true);
+    assert.equal(snap.sessions[0].id, 's-apr');
+    assert.equal(store.getSelectedSessionId(snap.sessions, '/repo/app'), 's-apr');
+
+    // TOCTOU conflict records fresh hash into conflicts without mutating session state.
+    const conflictRes = await store.approveSession('s-apr', 'approve_once', 'h1');
+    assert.equal(conflictRes.ok, false);
+    assert.equal(store.getSnapshot().conflicts['s-apr']?.screenHash, 'h-fresh');
+
+    // Retry with fresh hash clears conflict and transitions session out of needs_approval.
+    approveMode = 'ok';
+    const okRes = await store.approveSession('s-apr', 'approve_once', 'h-fresh');
+    assert.equal(okRes.ok, true);
+    assert.equal(store.getSnapshot().conflicts['s-apr'], undefined);
+    assert.equal(store.getSnapshot().sessions.find((s) => s.id === 's-apr')?.state, 'working');
+
+    // inspectBatch caches render_hash, forwards known_hashes, and preserves cached screen on unchanged.
+    await store.inspectBatch(['s-apr', 's-apr'], 45, true);
+    assert.equal(store.getSnapshot().inspectCache['s-apr']?.render_hash, 'r-1');
+    assert.equal(store.getSnapshot().inspectCache['s-apr']?.ansi_screen, '\x1b[32mok\x1b[0m');
+    await store.inspectBatch(['s-apr'], 45, true);
+    assert.equal(store.getSnapshot().inspectCache['s-apr']?.ansi_screen, '\x1b[32mok\x1b[0m');
+    assert.equal(store.getSnapshot().sessions.find((s) => s.id === 's-apr')?.progress, 'running tests');
+
+    // refreshSpaceFeed deduplicates by seq and resets on cwd change.
+    await store.refreshSpaceFeed('/repo/app', true);
+    await store.refreshSpaceFeed('/repo/app', false);
+    assert.deepEqual(store.getSnapshot().spaceFeed.map((i) => i.seq), [1, 2]);
+    assert.equal(store.getSnapshot().spaceFeedMaxSeq, 2);
+    await store.refreshSpaceFeed('/repo/other', false);
+    assert.deepEqual(store.getSnapshot().spaceFeed.map((i) => i.seq), [9]);
+    assert.equal(store.getSnapshot().spaceFeedCwd, '/repo/other');
+
+    // sendInput clears session draft and sends trimmed instruction.
+    store.setDraft('s-apr', '  run tests  ');
+    await store.sendInput('s-apr', '  run tests  ', 'idem-1');
+    assert.equal(store.getSnapshot().drafts['s-apr'], undefined);
+    const sendCall = rpcLog.find((c) => c.method === 'agentBridge/send');
+    assert.equal(sendCall?.payload?.text, 'run tests');
+    assert.equal(sendCall?.payload?.idempotency_key, 'idem-1');
+
+    // Mode, layout, lang, dismissFailed transitions notify subscribers.
+    store.setPrimaryMode('chat');
+    store.setTerminalLayout('grid');
+    store.setLang('en');
+    store.dismissFailed('s-idle');
+    snap = store.getSnapshot();
+    assert.equal(snap.primaryMode, 'chat');
+    assert.equal(snap.terminalLayout, 'grid');
+    assert.equal(snap.lang, 'en');
+    assert.equal(snap.dismissedFailed['s-idle'], true);
+    assert.ok(notifications > 5);
+    unsub();
+  } finally {
+    globalThis.__DSH_TRANSPORT__ = prevTransport;
+  }
+});
