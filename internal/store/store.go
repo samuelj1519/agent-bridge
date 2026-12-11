@@ -567,6 +567,100 @@ func (s *Store) MaxEventSeq(ctx context.Context) (int64, error) {
 	return maxSeq.Int64, nil
 }
 
+// ListSpaceEvents returns events belonging to any session in sessionIDs or task in taskIDs.
+// When afterSeq == 0, it returns the latest limit events ordered chronologically (seq ASC).
+// When afterSeq > 0, it returns up to limit events with seq > afterSeq ordered ascending.
+func (s *Store) ListSpaceEvents(ctx context.Context, sessionIDs, taskIDs []string, afterSeq int64, limit int) ([]Event, error) {
+	if limit <= 0 {
+		limit = 80
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	dedup := func(in []string) []string {
+		seen := make(map[string]bool, len(in))
+		out := make([]string, 0, len(in))
+		for _, v := range in {
+			v = strings.TrimSpace(v)
+			if v == "" || seen[v] {
+				continue
+			}
+			seen[v] = true
+			out = append(out, v)
+		}
+		return out
+	}
+	sids := dedup(sessionIDs)
+	tids := dedup(taskIDs)
+	if len(sids) == 0 && len(tids) == 0 {
+		return nil, nil
+	}
+
+	var (
+		clauses []string
+		args    []any
+	)
+	if len(sids) > 0 {
+		ph := make([]string, len(sids))
+		for i, id := range sids {
+			ph[i] = "?"
+			args = append(args, id)
+		}
+		clauses = append(clauses, "session_id IN ("+strings.Join(ph, ",")+")")
+	}
+	if len(tids) > 0 {
+		ph := make([]string, len(tids))
+		for i, id := range tids {
+			ph[i] = "?"
+			args = append(args, id)
+		}
+		clauses = append(clauses, "task_id IN ("+strings.Join(ph, ",")+")")
+	}
+	scopeWhere := "(" + strings.Join(clauses, " OR ") + ")"
+
+	var query string
+	if afterSeq <= 0 {
+		args = append(args, limit)
+		query = `
+			SELECT seq, session_id, task_id, kind, payload_json, idempotency_key, created_at
+			FROM (
+				SELECT seq, session_id, task_id, kind, payload_json, idempotency_key, created_at
+				FROM events
+				WHERE ` + scopeWhere + `
+				ORDER BY seq DESC
+				LIMIT ?
+			)
+			ORDER BY seq ASC`
+	} else {
+		args = append(args, afterSeq, limit)
+		query = `
+			SELECT seq, session_id, task_id, kind, payload_json, idempotency_key, created_at
+			FROM events
+			WHERE ` + scopeWhere + ` AND seq > ?
+			ORDER BY seq ASC
+			LIMIT ?`
+	}
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list space events: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []Event
+	for rows.Next() {
+		ev, err := scanEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate space events: %w", err)
+	}
+	return out, nil
+}
+
 func (s *Store) getEventByIdempotencyKey(ctx context.Context, key string) (Event, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT seq, session_id, task_id, kind, payload_json, idempotency_key, created_at

@@ -7,6 +7,9 @@ import {
   type RawSpaceProps,
   type ResolvedSpaceProps,
   type SessionSummary,
+  type SpaceFeedItem,
+  type SpaceGitFileDiff,
+  type SpaceGitSummary,
   type StartWorkerInput,
   type WorkbenchState,
   type WorkbenchStore,
@@ -37,7 +40,15 @@ export function createWorkbenchStore(ctx: DshClientContext): WorkbenchStore {
     showAllSpaces: false,
     lang: 'zh',
     dockVisible: false,
+    primaryMode: 'terminal',
     terminalLayout: 'single',
+    spaceFeed: [],
+    spaceFeedMaxSeq: 0,
+    spaceFeedCwd: '',
+    spaceGit: null,
+    spaceGitCwd: '',
+    gitDiffCache: {},
+    chatReceipts: [],
     dismissedFailed: {},
     drafts: {},
     conflicts: {},
@@ -229,6 +240,9 @@ export function createWorkbenchStore(ctx: DshClientContext): WorkbenchStore {
             void inspectSession(selId, 40).catch(() => {});
           }
         }
+        if (state.primaryMode === 'chat' && activeWorkspaceCwd) {
+          void refreshSpaceFeed(activeWorkspaceCwd, false).catch(() => {});
+        }
       }
       return data;
     } catch (err) {
@@ -308,12 +322,16 @@ export function createWorkbenchStore(ctx: DshClientContext): WorkbenchStore {
     }
   };
 
-  const sendInput = async (sessionId: string, text: string) => {
+  const sendInput = async (sessionId: string, text: string, idempotencyKey?: string) => {
     const zh = state.lang === 'zh';
     const clean = String(text || '').trim();
     if (!clean) return;
     try {
-      await rpc('agentBridge/send', { sessionId, text: clean });
+      await rpc('agentBridge/send', {
+        sessionId,
+        text: clean,
+        ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+      });
       const nextDrafts = { ...state.drafts };
       delete nextDrafts[sessionId];
       setState({ drafts: nextDrafts });
@@ -324,6 +342,90 @@ export function createWorkbenchStore(ctx: DshClientContext): WorkbenchStore {
       showToast(err instanceof Error ? err.message : String(err), true);
       throw err;
     }
+  };
+
+  const refreshSpaceFeed = async (cwd: string, reset = false): Promise<void> => {
+    const targetCwd = String(cwd || activeWorkspaceCwd || '').trim();
+    if (!targetCwd) return;
+    const switchedCwd = targetCwd !== state.spaceFeedCwd;
+    const since = reset || switchedCwd ? 0 : state.spaceFeedMaxSeq;
+    const out = await rpc<{ items?: SpaceFeedItem[]; max_seq?: number }>('agentBridge/spaceFeed', {
+      dshSessionId: activeDshSessionId,
+      cwd: targetCwd,
+      since,
+      limit: 80,
+    });
+    const incoming = Array.isArray(out?.items) ? out.items : [];
+    const nextMaxSeq = typeof out?.max_seq === 'number' ? out.max_seq : since;
+    if (reset || switchedCwd) {
+      setState({
+        spaceFeed: incoming,
+        spaceFeedMaxSeq: nextMaxSeq,
+        spaceFeedCwd: targetCwd,
+      });
+      return;
+    }
+    if (incoming.length === 0) {
+      if (nextMaxSeq !== state.spaceFeedMaxSeq) {
+        setState({ spaceFeedMaxSeq: nextMaxSeq });
+      }
+      return;
+    }
+    const existingSeqs = new Set(state.spaceFeed.map((it) => it.seq));
+    const merged = [...state.spaceFeed];
+    for (const item of incoming) {
+      if (!existingSeqs.has(item.seq)) merged.push(item);
+    }
+    setState({
+      spaceFeed: merged.slice(-200),
+      spaceFeedMaxSeq: Math.max(state.spaceFeedMaxSeq, nextMaxSeq),
+      spaceFeedCwd: targetCwd,
+    });
+  };
+
+  const refreshSpaceGit = async (cwd: string): Promise<void> => {
+    const targetCwd = String(cwd || activeWorkspaceCwd || '').trim();
+    if (!targetCwd) return;
+    try {
+      const out = await rpc<SpaceGitSummary>('agentBridge/spaceGit', {
+        dshSessionId: activeDshSessionId,
+        cwd: targetCwd,
+      });
+      setState({
+        spaceGit: out || { is_git: false },
+        spaceGitCwd: targetCwd,
+        gitDiffCache: {},
+      });
+    } catch {
+      // Keep chat & terminal responsive even if git status fails or times out.
+    }
+  };
+
+  const loadGitFileDiff = async (cwd: string, file: string): Promise<SpaceGitFileDiff> => {
+    const targetCwd = String(cwd || activeWorkspaceCwd || '').trim();
+    const cacheKey = `${targetCwd}::${file}`;
+    try {
+      const out = await rpc<SpaceGitFileDiff>('agentBridge/spaceGit', {
+        dshSessionId: activeDshSessionId,
+        cwd: targetCwd,
+        file,
+      });
+      setState({ gitDiffCache: { ...state.gitDiffCache, [cacheKey]: out } });
+      return out;
+    } catch (err) {
+      const failed: SpaceGitFileDiff = {
+        is_git: true,
+        file,
+        error: err instanceof Error ? err.message : String(err),
+      };
+      setState({ gitDiffCache: { ...state.gitDiffCache, [cacheKey]: failed } });
+      return failed;
+    }
+  };
+
+  const addChatReceipt = (text: string, isError = false) => {
+    const receipt = { id: `${Date.now()}-${Math.random()}`, text, isError, createdAt: Date.now() };
+    setState({ chatReceipts: [...state.chatReceipts.slice(-19), receipt] });
   };
 
   const startWorker = async (input: StartWorkerInput) => {
@@ -541,6 +643,7 @@ export function createWorkbenchStore(ctx: DshClientContext): WorkbenchStore {
       setState({ dockVisible: dockMountCount > 0 });
     },
     setShowAllSpaces: (v) => setState({ showAllSpaces: Boolean(v) }),
+    setPrimaryMode: (mode) => setState({ primaryMode: mode === 'chat' ? 'chat' : 'terminal' }),
     setTerminalLayout: (layout) => setState({ terminalLayout: layout === 'grid' ? 'grid' : 'single' }),
     setLang: (lang) => setState({ lang: lang === 'en' ? 'en' : 'zh' }),
     setDraft: (sessionId, text) => setState({ drafts: { ...state.drafts, [sessionId]: text } }),
@@ -553,6 +656,10 @@ export function createWorkbenchStore(ctx: DshClientContext): WorkbenchStore {
     inspectBatch,
     approveSession,
     sendInput,
+    refreshSpaceFeed,
+    refreshSpaceGit,
+    loadGitFileDiff,
+    addChatReceipt,
     startWorker,
     stopSession,
     saveHandoff,

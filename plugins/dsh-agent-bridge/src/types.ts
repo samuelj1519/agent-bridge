@@ -109,6 +109,54 @@ export interface ToastMessage {
   id: number;
 }
 
+export interface SpaceFeedItem {
+  seq: number;
+  kind: string;
+  session_id?: string;
+  task_id?: string;
+  worker?: string;
+  manager?: string;
+  title?: string;
+  state?: string;
+  summary: string;
+  tool_name?: string;
+  files?: string[];
+  detail?: string;
+  created_at: number;
+}
+
+export interface SpaceGitFile {
+  path: string;
+  status: string;
+  added: number;
+  removed: number;
+}
+
+export interface SpaceGitSummary {
+  is_git: boolean;
+  branch?: string;
+  dirty_count?: number;
+  files?: SpaceGitFile[];
+  truncated?: boolean;
+}
+
+export interface SpaceGitFileDiff {
+  is_git: boolean;
+  file?: string;
+  status?: string;
+  diff?: string;
+  binary?: boolean;
+  truncated?: boolean;
+  error?: string;
+}
+
+export interface ChatReceipt {
+  id: string;
+  text: string;
+  isError?: boolean;
+  createdAt: number;
+}
+
 export interface WorkbenchState {
   connected: boolean;
   offlineError: string;
@@ -121,7 +169,15 @@ export interface WorkbenchState {
   showAllSpaces: boolean;
   lang: 'zh' | 'en';
   dockVisible: boolean;
+  primaryMode: 'chat' | 'terminal';
   terminalLayout: 'single' | 'grid';
+  spaceFeed: SpaceFeedItem[];
+  spaceFeedMaxSeq: number;
+  spaceFeedCwd: string;
+  spaceGit: SpaceGitSummary | null;
+  spaceGitCwd: string;
+  gitDiffCache: Record<string, SpaceGitFileDiff>;
+  chatReceipts: ChatReceipt[];
   dismissedFailed: Record<string, boolean>;
   drafts: Record<string, string>;
   conflicts: Record<string, ApprovalConflict>;
@@ -150,6 +206,7 @@ export interface WorkbenchStore {
   setActiveSpaceContext: (sessionId: string, cwd?: string) => void;
   trackDockMount: (mounted: boolean) => void;
   setShowAllSpaces: (v: boolean) => void;
+  setPrimaryMode: (mode: 'chat' | 'terminal') => void;
   setTerminalLayout: (layout: 'single' | 'grid') => void;
   setLang: (lang: 'zh' | 'en') => void;
   setDraft: (sessionId: string, text: string) => void;
@@ -161,7 +218,11 @@ export interface WorkbenchStore {
   inspectSession: (sessionId: string, lines?: number, extra?: Record<string, unknown>) => Promise<InspectOutput | null>;
   inspectBatch: (sessionIds: string[], lines?: number, ansi?: boolean) => Promise<void>;
   approveSession: (sessionId: string, decision: string, expectedScreenHash: string) => Promise<ApproveResult>;
-  sendInput: (sessionId: string, text: string) => Promise<void>;
+  sendInput: (sessionId: string, text: string, idempotencyKey?: string) => Promise<void>;
+  refreshSpaceFeed: (cwd: string, reset?: boolean) => Promise<void>;
+  refreshSpaceGit: (cwd: string) => Promise<void>;
+  loadGitFileDiff: (cwd: string, file: string) => Promise<SpaceGitFileDiff>;
+  addChatReceipt: (text: string, isError?: boolean) => void;
   startWorker: (input: StartWorkerInput) => Promise<{ session_id?: string; task_id?: string }>;
   stopSession: (sessionId: string) => Promise<void>;
   saveHandoff: (sessionId: string, handoffNote: string) => Promise<void>;

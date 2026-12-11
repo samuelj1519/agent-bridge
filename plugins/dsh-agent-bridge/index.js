@@ -790,6 +790,49 @@ export function apply(ctx, config = {}) {
             );
             return { ok: true, value: out };
           }
+          case 'agentBridge/spaceFeed': {
+            const dshSid = String(body.dshSessionId || '');
+            const cwd = String(body.cwd || '').trim();
+            if (!cwd) {
+              return { ok: true, value: { items: [], max_seq: Number(body.since || 0) } };
+            }
+            const params = new URLSearchParams();
+            params.set('cwd', cwd);
+            if (body.since) params.set('since', String(body.since));
+            if (body.limit) params.set('limit', String(body.limit));
+            const ownedTasks = dshSid ? Array.from(ownedTasksByDsh.get(dshSid) ?? []) : [];
+            const ownedSess = dshSid ? Array.from(ownedSessionsByDsh.get(dshSid) ?? []) : [];
+            if (ownedTasks.length > 0) params.set('task_ids', ownedTasks.join(','));
+            if (ownedSess.length > 0) params.set('session_ids', ownedSess.join(','));
+            const out = await bridge.request('GET', `/api/space/feed?${params.toString()}`, undefined, signal);
+            return { ok: true, value: out };
+          }
+          case 'agentBridge/spaceGit': {
+            const dshSid = String(body.dshSessionId || '');
+            const reqCwd = String(body.cwd || '').trim();
+            if (!reqCwd) {
+              return { ok: true, value: { is_git: false } };
+            }
+            // Enforce DSH session workspace scoping so spaceGit cannot probe arbitrary host directories.
+            const agentsSvc = typeof ctx.get === 'function' ? ctx.get('agents') : ctx.agents;
+            const liveAgent = dshSid ? agentsSvc?.get?.(dshSid) : null;
+            const boundCwd = String(liveAgent?.session?.meta?.cwd || (dshSid ? watch.getPolicy(dshSid).cwd : '') || '').trim();
+            if (boundCwd && !matchesWorkspacePath(reqCwd, boundCwd)) {
+              return {
+                ok: false,
+                error: {
+                  code: 'agent-bridge/forbidden-workspace',
+                  message: 'requested cwd is outside the active DSH workspace',
+                  details: {},
+                },
+              };
+            }
+            const params = new URLSearchParams();
+            params.set('cwd', reqCwd);
+            if (body.file) params.set('file', String(body.file));
+            const out = await bridge.request('GET', `/api/space/git?${params.toString()}`, undefined, signal);
+            return { ok: true, value: out };
+          }
           case 'agentBridge/watchConfig': {
             const dshSessionId = String(body.dshSessionId || '');
             if (body.mode !== undefined || body.taskId !== undefined || body.cwd !== undefined) {

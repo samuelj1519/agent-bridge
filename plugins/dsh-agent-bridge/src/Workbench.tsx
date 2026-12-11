@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { AuthLoginCard, WorkbenchApprovalCard } from './ApprovalCard.tsx';
+import { SpaceChatView } from './ChatView.tsx';
 import { useWorkbench, withSpaceContext } from './store.ts';
 import { AnsiScreen, TerminalGridView } from './TerminalView.tsx';
 import type { ResolvedSpaceProps, WorkbenchStore } from './types.ts';
@@ -82,14 +83,15 @@ export function makeWorkbenchBody(store: WorkbenchStore) {
     const steerDraft = selected ? snap.drafts[selected.id] || '' : '';
 
     const isWideForGrid = containerWidth === 0 || containerWidth >= 760;
-    const effectiveGridMode = snap.terminalLayout === 'grid' && isWideForGrid && spaceSessions.length > 0;
+    const isChatMode = snap.primaryMode === 'chat';
+    const effectiveGridMode = !isChatMode && snap.terminalLayout === 'grid' && isWideForGrid && spaceSessions.length > 0;
 
-    // Fetch fresh screen whenever selected session changes in single-pane mode.
+    // Fetch fresh screen whenever selected session changes in single-pane terminal mode.
     React.useEffect(() => {
-      if (!effectiveGridMode && selected?.id) {
+      if (!isChatMode && !effectiveGridMode && selected?.id) {
         void store.inspectSession(selected.id, screenLines).catch(() => {});
       }
-    }, [selected?.id, screenLines, effectiveGridMode]);
+    }, [selected?.id, screenLines, effectiveGridMode, isChatMode]);
 
     const runAction = async (fn: () => Promise<unknown>) => {
       setBusy(true);
@@ -151,7 +153,25 @@ export function makeWorkbenchBody(store: WorkbenchStore) {
             ) : null}
           </div>
           <div className="ab-row">
-            {snap.connected && spaceSessions.length > 0 ? (
+            {snap.connected ? (
+              <div className="ab-seg" role="group" aria-label={zh ? '工作台视图切换' : 'Workbench view'}>
+                <button
+                  type="button"
+                  className={`ab-seg-btn${isChatMode ? ' active' : ''}`}
+                  onClick={() => store.setPrimaryMode('chat')}
+                >
+                  {zh ? '对话' : 'Chat'}
+                </button>
+                <button
+                  type="button"
+                  className={`ab-seg-btn${!isChatMode ? ' active' : ''}`}
+                  onClick={() => store.setPrimaryMode('terminal')}
+                >
+                  {zh ? '终端' : 'Terminal'}
+                </button>
+              </div>
+            ) : null}
+            {snap.connected && !isChatMode && spaceSessions.length > 0 ? (
               <div className="ab-seg" role="group" aria-label={zh ? '终端布局切换' : 'Terminal layout'}>
                 <button
                   type="button"
@@ -382,8 +402,26 @@ export function makeWorkbenchBody(store: WorkbenchStore) {
           </div>
         ) : null}
 
-        {/* Horizontal Agent Tab Bar (hidden when expanded into multi-pane Grid) */}
-        {snap.connected && spaceSessions.length > 0 && !effectiveGridMode ? (
+        {/* Single-Space Group Chat + Antigravity Git Diff View */}
+        {snap.connected && isChatMode ? (
+          <SpaceChatView
+            cwd={cwd}
+            sessions={spaceSessions}
+            selected={selected}
+            snap={snap}
+            zh={zh}
+            busy={busy}
+            store={store}
+            runAction={runAction}
+            onJumpTerminal={(sessionId) => {
+              store.selectSession(sessionId, cwd);
+              store.setPrimaryMode('terminal');
+            }}
+          />
+        ) : null}
+
+        {/* Horizontal Agent Tab Bar (hidden in Chat mode or expanded multi-pane Grid) */}
+        {snap.connected && !isChatMode && spaceSessions.length > 0 && !effectiveGridMode ? (
           <div className="ab-tabbar">
             {spaceSessions.map((s) => {
               const isSel = selected && selected.id === s.id;
@@ -410,7 +448,7 @@ export function makeWorkbenchBody(store: WorkbenchStore) {
         ) : null}
 
         {/* Empty Space State (clean & focused — zero noise from other projects) */}
-        {snap.connected && spaceSessions.length === 0 ? (
+        {snap.connected && !isChatMode && spaceSessions.length === 0 ? (
           <div className="ab-empty">
             <div style={{ fontWeight: 600 }}>
               {zh ? `「${spaceName}」当前没有运行中的工作 Agent` : `No active workers in ${spaceName}`}
@@ -441,7 +479,7 @@ export function makeWorkbenchBody(store: WorkbenchStore) {
         ) : null}
 
         {/* Main 80% Live Content Area for Selected Worker (single-pane or narrow auto-fallback) */}
-        {snap.connected && selected && !effectiveGridMode ? (
+        {snap.connected && !isChatMode && selected && !effectiveGridMode ? (
           <>
             <div className="ab-wb-main">
               {snap.terminalLayout === 'grid' && !isWideForGrid ? (

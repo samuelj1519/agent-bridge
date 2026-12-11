@@ -264,3 +264,51 @@ test('src/ansi.ts parses semicolon, colon, 256-color, TrueColor SGR and semantic
   assert.equal(plain[3][0].bold, true);
   assert.ok(plain[4].some((sp) => sp.text === 'internal/hud/hud.go:42' && sp.underline));
 });
+
+test('src/chatRouting.ts handles @all approval-skip, @worker disambiguation, and step grouping', async () => {
+  const { resolveMentionTarget, groupFeedEntries } = await import('./src/chatRouting.ts');
+  const { parseUnifiedDiff } = await import('./src/diff.ts');
+
+  const sessions = [
+    { id: 's-1', worker: 'codex', manager: 'herdr', state: 'working', native_id: 'p1' },
+    { id: 's-2', worker: 'codex', manager: 'herdr', state: 'needs_approval', native_id: 'p2' },
+    { id: 's-3', worker: 'agy', manager: 'herdr', state: 'idle', native_id: 'p3' },
+  ];
+
+  // 1. @all sends only to working/idle and skips needs_approval with reason.
+  const allRes = resolveMentionTarget('@all check tests', sessions, 's-1', true);
+  assert.equal(allRes.mode, 'all');
+  assert.deepEqual(allRes.targets.map((s) => s.id), ['s-1', 's-3']);
+  assert.equal(allRes.skipped.length, 1);
+  assert.equal(allRes.skipped[0].session.id, 's-2');
+
+  // 2. Ambiguous @codex (2 codex sessions) must NOT silently pick one; unique @agy routes directly.
+  const amb = resolveMentionTarget('@codex fix bug', sessions, 's-1', true);
+  assert.equal(amb.mode, 'ambiguous');
+  assert.equal(amb.candidates.length, 2);
+
+  const uniq = resolveMentionTarget('@agy summarize', sessions, 's-1', true);
+  assert.equal(uniq.mode, 'single');
+  assert.equal(uniq.target.id, 's-3');
+
+  const byId = resolveMentionTarget('@s-1 status', sessions, 's-3', true);
+  assert.equal(byId.mode, 'single');
+  assert.equal(byId.target.id, 's-1');
+
+  // 3. Consecutive working/hook_tool events from same session fold into one collapsible step group.
+  const blocks = groupFeedEntries([
+    { seq: 1, kind: 'user_prompt', session_id: 's-1', worker: 'codex', summary: 'Fix bug', created_at: 1000 },
+    { seq: 2, kind: 'hook_tool', session_id: 's-1', worker: 'codex', tool_name: 'read', summary: 'Read a.go', created_at: 1001 },
+    { seq: 3, kind: 'hook_tool', session_id: 's-1', worker: 'codex', tool_name: 'edit', summary: 'Edit a.go', created_at: 1002 },
+    { seq: 4, kind: 'state_changed', session_id: 's-1', worker: 'codex', state: 'idle', summary: 'Done', created_at: 1003 },
+  ]);
+  assert.equal(blocks.length, 3);
+  assert.equal(blocks[0].kind, 'item');
+  assert.equal(blocks[1].kind, 'step_group');
+  assert.equal(blocks[1].steps.length, 2);
+  assert.equal(blocks[2].kind, 'item');
+
+  // 4. Unified diff parser classifies meta, hunk, add, del, ctx.
+  const diffLines = parseUnifiedDiff('diff --git a/a.go b/a.go\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx');
+  assert.deepEqual(diffLines.map((l) => l.kind), ['meta', 'hunk', 'del', 'add', 'ctx']);
+});

@@ -140,6 +140,43 @@ func Mount(mux *http.ServeMux, hub *mcpserver.Hub, bearerToken string) {
 		writeJSON(w, map[string]any{"ok": err == nil, "task_id": in.TaskID, "status": in.Status}, err)
 	})))
 
+	mux.Handle("/api/space/feed", auth(bearerToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		q := r.URL.Query()
+		since, _ := strconv.ParseInt(strings.TrimSpace(q.Get("since")), 10, 64)
+		limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+		out, err := hub.SpaceFeed(r.Context(), mcpserver.SpaceFeedInput{
+			Cwd:        q.Get("cwd"),
+			Since:      since,
+			Limit:      limit,
+			TaskIDs:    splitCSVParam(q.Get("task_ids")),
+			SessionIDs: splitCSVParam(q.Get("session_ids")),
+		})
+		writeJSON(w, out, err)
+	})))
+
+	mux.Handle("/api/space/git", auth(bearerToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		q := r.URL.Query()
+		out, statusCode, err := inspectSpaceGit(r.Context(), q.Get("cwd"), q.Get("file"))
+		w.Header().Set("Content-Type", "application/json")
+		if err != nil {
+			if statusCode <= 0 {
+				statusCode = http.StatusBadRequest
+			}
+			w.WriteHeader(statusCode)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error(), "data": out})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	})))
+
 	mux.Handle("/api/events", auth(bearerToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		flusher, ok := w.(http.Flusher)
 		if !ok {
@@ -246,4 +283,18 @@ func writeJSON(w http.ResponseWriter, v any, err error) {
 		return
 	}
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func splitCSVParam(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }

@@ -791,6 +791,13 @@ func (h *Hub) Send(ctx context.Context, in SendInput) (SendOutput, error) {
 		}
 		return SendOutput{}, err
 	}
+	h.broadcast(Signal{
+		Seq:       ev.Seq,
+		SessionID: sess.ID,
+		TaskID:    sess.TaskID,
+		State:     manager.State(sess.State),
+		Detail:    truncateRunes(strings.TrimSpace(in.Text), 120),
+	})
 	return SendOutput{SessionID: sess.ID, Sent: true, EventSeq: ev.Seq}, nil
 }
 
@@ -1023,6 +1030,23 @@ func (h *Hub) InspectScreen(ctx context.Context, in InspectInput, wantANSI bool)
 		if err := h.store.UpdateTaskHandoff(ctx, sess.TaskID, note, strings.TrimSpace(in.UserAgent)); err != nil {
 			return InspectScreenOutput{}, err
 		}
+		payload, _ := json.Marshal(map[string]any{
+			"note":       note,
+			"user_agent": strings.TrimSpace(in.UserAgent),
+		})
+		handoffEv, _, _ := h.store.AppendEvent(ctx, store.Event{
+			SessionID:   sess.ID,
+			TaskID:      sess.TaskID,
+			Kind:        "handoff",
+			PayloadJSON: string(payload),
+		})
+		h.broadcast(Signal{
+			Seq:       handoffEv.Seq,
+			SessionID: sess.ID,
+			TaskID:    sess.TaskID,
+			State:     manager.State(sess.State),
+			Detail:    truncateRunes(note, 120),
+		})
 		savedTaskMeta = true
 	}
 	taskStatus := strings.ToLower(strings.TrimSpace(in.TaskStatus))
@@ -1221,18 +1245,25 @@ type WatchOutput struct {
 // HookEvent is an optional lightweight structured callback posted by worker hooks
 // (e.g. Codex/Grok/Agy lifecycle hooks) to POST /hooks/event.
 type HookEvent struct {
-	SessionID string `json:"session_id,omitempty"`
-	NativeID  string `json:"native_id,omitempty"`
-	Manager   string `json:"manager,omitempty"`
-	State     string `json:"state"`
-	Detail    string `json:"detail,omitempty"`
+	SessionID string   `json:"session_id,omitempty"`
+	NativeID  string   `json:"native_id,omitempty"`
+	Manager   string   `json:"manager,omitempty"`
+	State     string   `json:"state,omitempty"`
+	ToolName  string   `json:"tool_name,omitempty"`
+	Files     []string `json:"files,omitempty"`
+	Detail    string   `json:"detail,omitempty"`
 }
 
 // IngestHookEvent applies a structured worker hook update and wakes matching watchers.
 func (h *Hub) IngestHookEvent(ctx context.Context, ev HookEvent) (string, error) {
-	st := manager.State(strings.TrimSpace(ev.State))
-	if !isValidState(st) {
+	rawState := strings.TrimSpace(ev.State)
+	toolName := strings.TrimSpace(ev.ToolName)
+	st := manager.State(rawState)
+	if rawState != "" && !isValidState(st) {
 		return "", fmt.Errorf("invalid state %q", ev.State)
+	}
+	if rawState == "" && toolName == "" {
+		return "", errors.New("state or tool_name is required")
 	}
 
 	var (
@@ -1278,18 +1309,58 @@ func (h *Hub) IngestHookEvent(ctx context.Context, ev HookEvent) (string, error)
 		return "", err
 	}
 
-	if err := h.store.UpdateSessionState(ctx, sess.ID, string(st), ""); err != nil {
-		return "", err
+	files := make([]string, 0, min(len(ev.Files), 20))
+	for _, f := range ev.Files {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		files = append(files, f)
+		if len(files) >= 20 {
+			break
+		}
 	}
-	payload, _ := json.Marshal(map[string]any{"source": "hook", "state": st, "detail": ev.Detail})
+
+	if rawState != "" {
+		if err := h.store.UpdateSessionState(ctx, sess.ID, string(st), ""); err != nil {
+			return "", err
+		}
+	} else {
+		// Tool-only hook: preserve current session state (never clobber needs_approval).
+		st = manager.State(sess.State)
+	}
+
+	body := map[string]any{
+		"source": "hook",
+		"state":  st,
+		"detail": strings.TrimSpace(ev.Detail),
+	}
+	if toolName != "" {
+		body["tool_name"] = toolName
+	}
+	if len(files) > 0 {
+		body["files"] = files
+	}
+	payload, _ := json.Marshal(body)
+	kind := "hook_" + string(st)
+	if rawState == "" && toolName != "" {
+		kind = "hook_tool"
+	}
 	hookEv, _, _ := h.store.AppendEvent(ctx, store.Event{
 		SessionID:   sess.ID,
 		TaskID:      sess.TaskID,
-		Kind:        "hook_" + string(st),
+		Kind:        kind,
 		PayloadJSON: string(payload),
 	})
-	if d := strings.TrimSpace(ev.Detail); d != "" {
-		h.setSessionProgress(sess.ID, d)
+	progressLine := strings.TrimSpace(ev.Detail)
+	if progressLine == "" && toolName != "" {
+		progressLine = toolName
+		if len(files) > 0 {
+			progressLine += " " + files[0]
+		}
+	}
+	if progressLine != "" {
+		h.setSessionProgress(sess.ID, progressLine)
 	}
 	h.broadcast(Signal{
 		Seq:       hookEv.Seq,
