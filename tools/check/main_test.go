@@ -166,3 +166,19 @@ func TestAnalyzeTestDiff(t *testing.T) {
 		}
 	})
 }
+
+func TestAnalyzeTestDiffIgnoresStringsAndComments(t *testing.T) {
+	nameStatus := "M\ttools/check/main_test.go\n"
+	patch := strings.Join([]string{
+		"diff --git a/tools/check/main_test.go b/tools/check/main_test.go",
+		"--- a/tools/check/main_test.go",
+		"+++ b/tools/check/main_test.go",
+		"@@ -10,0 +11,4 @@",
+		"+// Example comment mentioning t.Skip(\"flaky\")",
+		"+fixture := \"+    t.Skip(\\\"flaky\\\")\"",
+		"+_ = fixture",
+	}, "\n")
+	if got := analyzeTestDiff(nameStatus, patch); len(got) != 0 {
+		t.Fatalf("analyzeTestDiff() falsely flagged string/comment fixture: %v", got)
+	}
+}

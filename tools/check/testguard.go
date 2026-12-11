@@ -140,23 +140,25 @@ func analyzeTestDiff(nameStatus, patch string) []string {
 			continue
 		case strings.HasPrefix(line, "+"):
 			body := line[1:]
+			code := stripStringsAndComments(body)
 			d := deltas[curFile]
-			if skipOnlyPattern.MatchString(body) {
+			if skipOnlyPattern.MatchString(code) {
 				d.addedSkipOrOnly++
 			}
-			if testDeclPattern.MatchString(body) {
+			if testDeclPattern.MatchString(code) {
 				d.addedDecls++
 			}
-			if assertionPattern.MatchString(body) {
+			if assertionPattern.MatchString(code) {
 				d.addedAsserts++
 			}
 		case strings.HasPrefix(line, "-"):
 			body := line[1:]
+			code := stripStringsAndComments(body)
 			d := deltas[curFile]
-			if testDeclPattern.MatchString(body) {
+			if testDeclPattern.MatchString(code) {
 				d.removedDecls++
 			}
-			if assertionPattern.MatchString(body) {
+			if assertionPattern.MatchString(code) {
 				d.removedAsserts++
 			}
 		}
@@ -179,4 +181,37 @@ func analyzeTestDiff(nameStatus, patch string) []string {
 	}
 
 	return violations
+}
+
+func stripStringsAndComments(line string) string {
+	var b strings.Builder
+	b.Grow(len(line))
+	var quote byte
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' && quote != '`' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(line) && line[i+1] == '/' {
+			break
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			quote = c
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
