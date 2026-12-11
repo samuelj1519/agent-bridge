@@ -58,7 +58,16 @@ func check(args []string) error {
 		return formatFiles()
 	case "vuln":
 		return runTool("GOVULNCHECK_BIN", vulnModule, "./...")
+	case "full":
+		if err := runQuickChecks(true); err != nil {
+			return err
+		}
+		return runTool("GOVULNCHECK_BIN", vulnModule, "./...")
 	}
+	return runQuickChecks(false)
+}
+
+func runQuickChecks(requirePluginDevDeps bool) error {
 	if err := checkFormat(); err != nil {
 		return err
 	}
@@ -68,17 +77,47 @@ func check(args []string) error {
 	if err := runTool("GOLANGCI_LINT_BIN", linterModule, "run"); err != nil {
 		return err
 	}
-	return execCmd("go", "test", "-race", "-count=1", "./...")
+	if err := execCmd("go", "test", "-race", "-count=1", "./..."); err != nil {
+		return err
+	}
+	return checkDSHPlugin(requirePluginDevDeps)
+}
+
+func checkDSHPlugin(requireDevDeps bool) error {
+	pluginDir := filepath.Join("plugins", "dsh-agent-bridge")
+	if _, err := os.Stat(filepath.Join(pluginDir, "index.test.mjs")); err != nil {
+		return nil
+	}
+	if _, err := exec.LookPath("node"); err != nil {
+		if requireDevDeps {
+			return fmt.Errorf("node is required for full checks: %w", err)
+		}
+		return nil
+	}
+	if err := execCmd("node", "--test", filepath.Join(pluginDir, "index.test.mjs")); err != nil {
+		return err
+	}
+	nodeModules := filepath.Join(pluginDir, "node_modules")
+	if _, err := os.Stat(nodeModules); err != nil {
+		if requireDevDeps {
+			return fmt.Errorf("missing %s (run 'npm --prefix %s ci' before full checks)", nodeModules, pluginDir)
+		}
+		return nil
+	}
+	if err := execCmd("npm", "--prefix", pluginDir, "run", "typecheck"); err != nil {
+		return err
+	}
+	return execCmd("npm", "--prefix", pluginDir, "run", "check:build")
 }
 
 func checkMode(args []string) (string, error) {
 	if len(args) == 0 {
 		return "check", nil
 	}
-	if len(args) == 1 && (args[0] == "fmt" || args[0] == "vuln") {
+	if len(args) == 1 && (args[0] == "fmt" || args[0] == "vuln" || args[0] == "full") {
 		return args[0], nil
 	}
-	return "", errors.New("usage: go run ./tools/check [fmt|vuln]")
+	return "", errors.New("usage: go run ./tools/check [fmt|vuln|full]")
 }
 
 func goFiles() ([]string, error) {

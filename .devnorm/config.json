@@ -1,4 +1,17 @@
 {
-  "hooksInstalled": false,
-  "quickCmd": ["go", "run", "./tools/check"]
+  "hooksInstalled": true,
+  "quickCmd": ["go", "run", "./tools/check"],
+  "commitCmd": ["go", "run", "./tools/check"],
+  "fullCmd": ["go", "run", "./tools/check", "full"],
+  "fixCmd": ["go", "run", "./tools/check", "fmt"],
+  "healthCmds": [
+    {
+      "name": "full-checks-and-vuln",
+      "cmd": ["go", "run", "./tools/check", "full"]
+    },
+    {
+      "name": "go-package-coverage",
+      "cmd": ["go", "test", "-cover", "./internal/...", "./cmd/..."]
+    }
+  ]
 }

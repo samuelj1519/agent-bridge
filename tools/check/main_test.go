@@ -17,6 +17,7 @@ func TestCheckMode(t *testing.T) {
 		{nil, "check", true},
 		{[]string{"fmt"}, "fmt", true},
 		{[]string{"vuln"}, "vuln", true},
+		{[]string{"full"}, "full", true},
 		{[]string{"unknown"}, "", false},
 		{[]string{"vuln", "extra"}, "", false},
 	} {

@@ -346,3 +346,98 @@ test('src/dag.ts hides without depends_on, computes Kahn layers/edges, and maps 
   assert.equal(effectiveNodeStatus(nodes[1], sessMap), 'needs_approval');
   assert.equal(effectiveNodeStatus(nodes[2], sessMap), 'skipped', 'manual skipped must not be overwritten by session state');
 });
+
+test('src/ansi.ts 16-color light and dark palettes meet WCAG 2.2 AA (>= 4.5:1) contrast', async () => {
+  const { LIGHT_16, DARK_16 } = await import('./src/ansi.ts');
+  const hexToRgb = (h) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+  const relLum = ([r, g, b]) => {
+    const f = (v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+  };
+  const contrast = (c1, c2) => {
+    const l1 = relLum(c1);
+    const l2 = relLum(c2);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+  const lightBg = [248, 250, 252];
+  const darkBg = [15, 23, 42];
+  for (let i = 0; i < LIGHT_16.length; i++) {
+    const ratio = contrast(hexToRgb(LIGHT_16[i]), lightBg);
+    assert.ok(ratio >= 4.5, `LIGHT_16[${i}] (${LIGHT_16[i]}) contrast ${ratio.toFixed(2)} < 4.5`);
+  }
+  for (let i = 0; i < DARK_16.length; i++) {
+    const ratio = contrast(hexToRgb(DARK_16[i]), darkBg);
+    assert.ok(ratio >= 4.5, `DARK_16[${i}] (${DARK_16[i]}) contrast ${ratio.toFixed(2)} < 4.5`);
+  }
+});
+
+test('host-rpc.js enforces spaceGit workspace boundary and wires inspectBatch, spaceFeed, and taskPlan', async () => {
+  const { createBridgeRpcHandler } = await import('./host-rpc.js');
+  const calls = [];
+  const observedHashes = new Map();
+  const ownedSessionsByDsh = new Map([['dsh-1', new Set(['s-owned'])]]);
+  const ownedTasksByDsh = new Map([['dsh-1', new Set(['t-owned'])]]);
+  const watch = new WatchCoordinator();
+  watch.setPolicy('dsh-1', { cwd: '/repo/project' });
+
+  const handler = createBridgeRpcHandler({
+    bridge: {
+      request: async (method, urlPath, body) => {
+        calls.push({ method, urlPath, body });
+        if (urlPath === '/api/inspect/batch') {
+          return { items: [{ session_id: 's-1', screen_hash: 'h25-abc', render_hash: 'r-1' }] };
+        }
+        return { ok: true };
+      },
+    },
+    watch,
+    ctx: {
+      get: (svc) => (svc === 'agents' ? { get: (id) => (id === 'dsh-1' ? { session: { meta: { cwd: '/repo/project' } } } : null) } : null),
+    },
+    observedHashes,
+    ownedSessionsByDsh,
+    ownedTasksByDsh,
+    recordOwnedByDsh: () => {},
+    recordObservedFromStatus: () => {},
+    matchesWorkspacePath,
+    makeUserMessage: (text, source) => ({ id: 'm1', role: 'user', content: [{ type: 'text', text }], source }),
+  });
+
+  // 1. spaceGit rejects cross-workspace cwd probing with forbidden-workspace error.
+  const denied = await handler('agentBridge/spaceGit', { dshSessionId: 'dsh-1', cwd: '/etc' });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error.code, 'agent-bridge/forbidden-workspace');
+  assert.equal(calls.length, 0, 'blocked spaceGit must never call bridge daemon');
+
+  // 2. spaceGit allows active workspace and its subdirectories.
+  const allowed = await handler('agentBridge/spaceGit', { dshSessionId: 'dsh-1', cwd: '/repo/project/sub', file: 'a.go' });
+  assert.equal(allowed.ok, true);
+  assert.match(calls[0].urlPath, /^\/api\/space\/git\?/);
+  assert.match(calls[0].urlPath, /file=a\.go/);
+
+  // 3. inspectBatch syncs 25-line screen_hash into observedHashes.
+  const batchRes = await handler('agentBridge/inspectBatch', { sessionIds: ['s-1'], lines: 45, knownHashes: { 's-1': 'prev' } });
+  assert.equal(batchRes.ok, true);
+  assert.equal(observedHashes.get('s-1'), 'h25-abc');
+
+  // 4. spaceFeed attaches owned task_ids and session_ids for the DSH window.
+  await handler('agentBridge/spaceFeed', { dshSessionId: 'dsh-1', cwd: '/repo/project', since: 10 });
+  const feedCall = calls.find((c) => c.urlPath.startsWith('/api/space/feed'));
+  assert.ok(feedCall);
+  assert.match(feedCall.urlPath, /task_ids=t-owned/);
+  assert.match(feedCall.urlPath, /session_ids=s-owned/);
+
+  // 5. taskPlan supports atomic single-node patch and full plan_nodes replacement.
+  await handler('agentBridge/taskPlan', { taskId: 't-1', nodeId: 'n2', status: 'skipped' });
+  const patchCall = calls.at(-1);
+  assert.deepEqual(patchCall.body, { task_id: 't-1', node_id: 'n2', status: 'skipped' });
+
+  await handler('agentBridge/taskPlan', { taskId: 't-1', planNodes: [] });
+  const clearCall = calls.at(-1);
+  assert.deepEqual(clearCall.body, { task_id: 't-1', plan_nodes: [] });
+
+  watch.dispose();
+});

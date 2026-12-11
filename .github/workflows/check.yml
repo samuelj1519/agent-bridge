@@ -23,6 +23,20 @@ jobs:
           cache: true
           cache-dependency-path: go.sum
       - run: go run ./tools/check
+  dsh-plugin:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: plugins/dsh-agent-bridge/package-lock.json
+      - run: npm --prefix plugins/dsh-agent-bridge ci
+      - run: npm --prefix plugins/dsh-agent-bridge run typecheck
+      - run: npm --prefix plugins/dsh-agent-bridge run check:build
+      - run: npm --prefix plugins/dsh-agent-bridge test
   vuln:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest

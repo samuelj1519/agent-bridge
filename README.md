@@ -12,15 +12,17 @@
 ## Requirements
 
 - macOS ARM64 (primary target; Linux supported for CI and headless use)
-- Go `1.27.4` (and a C compiler for `go test -race`)
+- Go `1.27.5` (pinned in `mise.toml`; C compiler for `go test -race`)
 - At least one terminal agent manager: `herdr-core` (`hc`), `herdr`, or `rex`
+- Node `24+` (optional, for running `plugins/dsh-agent-bridge` tests and `esbuild` client builds)
 
 ## Quick commands
 
 ```sh
 go run ./cmd/agent-bridge --help
 go run ./cmd/agent-bridge --version
-go run ./tools/check          # gofmt, go vet, golangci-lint, go test -race
+go run ./tools/check          # gofmt, go vet, golangci-lint, go test -race, and DSH plugin checks
+go run ./tools/check full     # full trusted checks (includes plugin typecheck, check:build, and govulncheck)
 go run ./tools/check fmt      # format Go files in place
 go run ./tools/check vuln     # govulncheck (on demand / pre-release)
 ```
@@ -39,6 +41,7 @@ git config core.hooksPath .githooks
 - [Implementation Plan (`docs/plan.md`)](docs/plan.md) — M0–M3 roadmap and real-world acceptance criteria
 - [Current Status (`docs/STATUS.md`)](docs/STATUS.md) — live progress and verified local environment
 - [Go Conventions (`docs/conventions.md`)](docs/conventions.md) — coding style and daily checks
+- [DSH Single-Space Workbench v2 (`docs/dsh-workbench-v2.md`)](docs/dsh-workbench-v2.md) — optional DeepSeek Harness native plugin (`plugins/dsh-agent-bridge`) architecture and slices
 - [Client Setup (`configs/README.md`)](configs/README.md) & [Universal Skill (`skills/agent-bridge/SKILL.md`)](skills/agent-bridge/SKILL.md)
 
 [MIT](LICENSE).

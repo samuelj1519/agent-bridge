@@ -7,8 +7,8 @@
 
 | 工具 | 实测版本 / 状态 | 实测进展 |
 | :--- | :--- | :--- |
-| Go | `go1.27.4 darwin/arm64`（via `mise`） | `tools/check` 全绿（`0 issues`，10 个包 `-race`）；`govulncheck` `0` 漏洞 |
-| `dn` (DevNorm) | `1.1.0` | `.devnorm/config.json` 与便携式 `.githooks/pre-push` 已就绪 |
+| Go | `go1.27.5 darwin/arm64`（via `mise` + 项目 `mise.toml`） | `tools/check full` 全绿（`0 issues`，10 个包 `-race`，DSH 插件 `typecheck` + `check:build` + `node --test` 10/10）；`govulncheck` `0` 漏洞 |
+| `dn` (DevNorm) | `1.2.0` | `.devnorm/config.json`（含 `quickCmd`/`commitCmd`/`fullCmd`/`fixCmd`/`healthCmds`）与便携式 `.githooks/` 已就绪 |
 | `herdr-core` | `hc 0.1.20`（运行中） | 自动发现、`terminal.*` 读写、`events.subscribe` 亚秒级实时唤醒 |
 | `herdr` | `herdr 0.9.5`（运行中） | 自动发现 `~/.config/herdr/herdr.sock`（Protocol 22），实时观测并自动对账多个 `agy` 窗格 |
 | `rex` | `rex 1.0.1`（`/Applications/Rex.app`，API rev 31） | 自动发现本机 Rex Server，真机通过 `block ls`/`process`/`program_status`/`capture` 读取运行中的 `codex` 窗格 |

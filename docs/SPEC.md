@@ -18,7 +18,7 @@
 
 | 层次 | 首版范围 | 接入原则 |
 | :--- | :--- | :--- |
-| **用户 Agent** | DeepSeek Harness (`dsh`)、Codex（Desktop/CLI）、Antigravity (`agy`/App) | **三端共用同一套本地 Streamable HTTP MCP 端点**（6 个精简工具，总定义 <1,000 tokens）；配套薄 CLI 与极简 Skill，不再为各宿主写紧耦合插件 |
+| **用户 Agent** | DeepSeek Harness (`dsh`)、Codex（Desktop/CLI）、Antigravity (`agy`/App) | **三端共用同一套本地 Streamable HTTP MCP 端点**（6 个精简工具，输入定义 `<1,000` tokens）与同名薄 CLI；同时为 `dsh` 提供可选零运行时依赖原生单空间工作台插件（`plugins/dsh-agent-bridge`，详见 [dsh-workbench-v2.md](dsh-workbench-v2.md)） |
 | **下游管理器** | 核心：`herdr-core`、`herdr`（TUI）；兼容扩展：`rex` 及未来同类工具 | **路线 A**：完全由管理器托管工作 Agent 进程与 PTY，Bridge 不再自建 `node-worker` 包装层；用户随时可直接原生 `attach` |
 | **工作 Agent** | `Agy`、`Codex`、`Grok` | 直接运行在管理器终端内；通过轻量声明式 `WorkerProfile` + 可选轻量 Hook 增强状态与审批识别，核心架构对工作端零硬编码分支 |
 
@@ -60,5 +60,5 @@
 | `bridge_start` | 发起工作会话 | `worker` (`codex`/`grok`/`agy`), `cwd`, `prompt`, 可选 `task_id`/`title`/`manager`；一句话直启，无需预写静态材料文件 |
 | `bridge_send` | 发送多轮指令/纠偏 | `session_id`, `text`, 可选 `idempotency_key`；目标处于 `needs_approval` 时拒绝盲发文字并提示先处理审批 |
 | `bridge_approve` | 响应授权/交互提示 | `session_id`, `decision` (`approve_once`/`approve_session`/`deny`/`custom_keys`), `expected_screen_hash` |
-| `bridge_inspect` | 按需查看详细输出 | `session_id`, 可选 `lines`（默认 40）、`handoff_note`（更新任务交接摘要）、`task_status`（`active`/`paused`/`done` 归档任务），或 `stop: true` 停止会话 |
+| `bridge_inspect` | 按需查看详细输出 | `session_id`, 可选 `lines`（默认 40）、`handoff_note`（更新任务交接摘要）、`task_status`（`active`/`paused`/`done` 归档任务）、`plan_nodes`（可选任务依赖 DAG 节点），或 `stop: true` 停止会话 |
 | `bridge_watch` | 实时双向事件等待 | `session_id` 或 `task_id`, `timeout_sec`（默认 30，最大 120）；一旦触发 `needs_approval`/`needs_input`/`failed`/`idle`/`exited` 毫秒级返回事件卡 |

@@ -258,3 +258,91 @@ VALUES ('t-legacy', 'Legacy', 'Keep working', '/repo', 'active', 1000, 1000);
 		t.Fatalf("reloaded migrated task = %+v, err=%v", got2, err)
 	}
 }
+
+func TestSpaceEventsSessionEventsAndPruning(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	if maxSeq, err := st.MaxEventSeq(ctx); err != nil || maxSeq != 0 {
+		t.Fatalf("MaxEventSeq(empty) = %d, %v; want 0", maxSeq, err)
+	}
+	// Empty session/task filters must short-circuit cleanly without SQL syntax error.
+	if evs, err := st.ListSpaceEvents(ctx, nil, nil, 0, 10); err != nil || len(evs) != 0 {
+		t.Fatalf("ListSpaceEvents(empty) = %v, %v; want nil, nil", evs, err)
+	}
+
+	if _, err := st.CreateTask(ctx, Task{ID: "t-sp", Title: "Space", Goal: "G", WorkspaceDir: "/repo"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSession(ctx, Session{
+		ID: "s-sp", TaskID: "t-sp", ManagerKind: "herdr", ManagerEndpoint: "/tmp/h.sock",
+		NativeID: "w1:p1", WorkerKind: "codex", Cwd: "/repo", State: "working",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateSessionScreenHash(ctx, "s-sp", "hash1234"); err != nil {
+		t.Fatalf("UpdateSessionScreenHash: %v", err)
+	}
+
+	oldTime := time.Now().UTC().Add(-10 * 24 * time.Hour)
+	for i := 0; i < 4; i++ {
+		ts := time.Now().UTC()
+		if i == 0 {
+			ts = oldTime
+		}
+		if _, _, err := st.AppendEvent(ctx, Event{
+			SessionID:   "s-sp",
+			TaskID:      "t-sp",
+			Kind:        "user_sent",
+			PayloadJSON: `{"text":"msg"}`,
+			CreatedAt:   ts,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Initial load (afterSeq=0, limit=2) returns the LATEST 2 events in ascending seq order.
+	latest, err := st.ListSpaceEvents(ctx, []string{"s-sp", "s-sp"}, []string{"t-sp"}, 0, 2)
+	if err != nil || len(latest) != 2 || latest[0].Seq != 3 || latest[1].Seq != 4 {
+		t.Fatalf("ListSpaceEvents(latest 2) = %+v, err=%v; want seqs 3,4", latest, err)
+	}
+	// Incremental load (afterSeq=2) returns seqs 3,4.
+	inc, err := st.ListSpaceEvents(ctx, nil, []string{"t-sp"}, 2, 10)
+	if err != nil || len(inc) != 2 || inc[0].Seq != 3 || inc[1].Seq != 4 {
+		t.Fatalf("ListSpaceEvents(afterSeq=2) = %+v, err=%v; want seqs 3,4", inc, err)
+	}
+	// ListSessionEvents returns chronological tail.
+	sessEvs, err := st.ListSessionEvents(ctx, "s-sp", 2)
+	if err != nil || len(sessEvs) != 2 || sessEvs[0].Seq != 3 || sessEvs[1].Seq != 4 {
+		t.Fatalf("ListSessionEvents = %+v, err=%v", sessEvs, err)
+	}
+	if maxSeq, err := st.MaxEventSeq(ctx); err != nil || maxSeq != 4 {
+		t.Fatalf("MaxEventSeq = %d, %v; want 4", maxSeq, err)
+	}
+
+	// PruneOldRecords deletes events older than cutoff and keeps newer ones.
+	if err := st.PruneOldRecords(ctx, time.Now().UTC().Add(-24*time.Hour)); err != nil {
+		t.Fatalf("PruneOldRecords: %v", err)
+	}
+	afterPrune, err := st.ListEventsSince(ctx, 0, 10)
+	if err != nil || len(afterPrune) != 3 {
+		t.Fatalf("ListEventsSince after prune = %d items, err=%v; want 3", len(afterPrune), err)
+	}
+
+	// DeleteEvent & DeleteTask & ErrNotFound branches.
+	if err := st.DeleteEvent(ctx, afterPrune[0].Seq); err != nil {
+		t.Fatalf("DeleteEvent: %v", err)
+	}
+	if _, err := st.CreateTask(ctx, Task{ID: "t-del", Title: "Del", Goal: "G", WorkspaceDir: "/repo"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteTask(ctx, "t-del"); err != nil {
+		t.Fatalf("DeleteTask: %v", err)
+	}
+	if err := st.UpdateTaskHandoff(ctx, "missing", "note", "dsh"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateTaskHandoff(missing) = %v; want ErrNotFound", err)
+	}
+	if err := st.UpdateTaskPlan(ctx, "missing", "[]"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateTaskPlan(missing) = %v; want ErrNotFound", err)
+	}
+}

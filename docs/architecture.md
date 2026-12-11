@@ -35,7 +35,7 @@ flowchart TB
 
 | 决策项 | 选型 | 理由 |
 | :--- | :--- | :--- |
-| **开发语言** | **Go 1.27.4** | 单静态二进制、常驻内存 ~15–25 MB、goroutine/channel 天然契合多路 Socket 实时订阅、1 秒级编译、AI 编写与改错极省 Token |
+| **开发语言** | **Go 1.27.5** | 单静态二进制、常驻内存 ~15–25 MB、goroutine/channel 天然契合多路 Socket 实时订阅、1 秒级编译、AI 编写与改错极省 Token |
 | **MCP SDK** | `github.com/modelcontextprotocol/go-sdk` | 官方 + Google 联合维护 Tier 1 SDK，原生支持无状态 Streamable HTTP（`Stateless: true`，抗 Daemon 重启与长空闲断连），直接挂载标准库 `net/http` |
 | **本地持久化** | 单文件 SQLite（**WAL 模式**，`modernc.org/sqlite` 纯 Go 无 CGO） | 单库单事务消除一切跨文件 2PC / 崩溃恢复泥潭，支持并发读写，零 CGO 交叉编译负担 |
 | **本地 Web HUD** | Go `//go:embed index.html` 内嵌极简 HTML + SSE | 零前端构建链、零 Node 依赖，与 Daemon 同进程分发 |
@@ -44,14 +44,15 @@ flowchart TB
 ## 3. 代码模块布局
 
 - `cmd/agent-bridge`：单二进制入口，`signal.NotifyContext` 信号处理，分派 `daemon`、`hud` 与同名薄 CLI 子命令（CLI 通过本地回环 HTTP 调 Daemon）。
-- `internal/manager`：统一 `Adapter` 接口（[manager.go](../internal/manager/manager.go)）与三套后端实现：
+- `internal/manager`：统一 `Adapter`（8 方法）与可选 `ANSIReader`（SGR 彩色读屏）接口（[manager.go](../internal/manager/manager.go)）与三套后端实现：
   - `internal/manager/herdrcore`
   - `internal/manager/herdr`
   - `internal/manager/rex`
-- `internal/worker`：声明式 `WorkerProfile`（`codex`、`grok`、`agy`）、ANSI 清洗与审批/失败屏幕提取。
-- `internal/store`：单文件 `~/.agent-bridge/bridge.sqlite`（`PRAGMA journal_mode=WAL; busy_timeout=5000;`）。
-- `internal/mcpserver`：6 工具注册、精简输出格式化、`bridge_watch` 实时唤醒与可选 `POST /hooks/event` 回调接收。
-- `internal/hud`：本地 Web HUD 页面、SSE 事件推送与 macOS 原生系统通知（检测到 `terminal-notifier` 时支持点击打开 HUD，否则回退 `osascript`）。
+- `internal/worker`：声明式 `WorkerProfile`（`codex`、`grok`、`agy`）、ANSI 清洗（`CleanScreen`）与安全 SGR 保留（`SanitizeANSI`）、交互/审批/OAuth/失败屏幕提取。
+- `internal/store`：单文件 `~/.agent-bridge/bridge.sqlite`（`PRAGMA journal_mode=WAL; busy_timeout=5000; user_version=1`，含 `tasks.plan_json` 前向迁移）。
+- `internal/mcpserver`：6 工具注册（输入定义 `<1k` Token）、精简输出格式化、`bridge_watch` 实时唤醒、单空间事件聚合（`SpaceFeed`）、任务 DAG 校验（`PlanNode`）与可选 `POST /hooks/event` 回调接收。
+- `internal/hud`：本地 Web HUD 页面、SSE 事件推送、批量增量读屏（`/api/inspect/batch`）、单空间事件流（`/api/space/feed`）、只读工作区 Git 变更与 Diff（`/api/space/git`）、任务计划原子更新（`/api/task/plan`）与 macOS 原生系统通知。
+- `plugins/dsh-agent-bridge`：DeepSeek Harness 可选单空间多 Agent 工作台插件（Host ESM 零运行依赖 + TypeScript/JSX 经 dev-only `esbuild` 编译为单一 `client.js`，详见 [dsh-workbench-v2.md](dsh-workbench-v2.md)）。
 
 ## 4. 下游管理器真实协议映射（基于本机实测 Schema）
 
@@ -81,6 +82,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   status          TEXT NOT NULL DEFAULT 'active', -- active | paused | done
   handoff_summary TEXT NOT NULL DEFAULT '',
   last_user_agent TEXT NOT NULL DEFAULT '',
+  plan_json       TEXT NOT NULL DEFAULT '',
   created_at      INTEGER NOT NULL,
   updated_at      INTEGER NOT NULL
 );

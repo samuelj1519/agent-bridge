@@ -15,7 +15,8 @@ Before editing, check the working directory, Git branch, uncommitted changes, an
 - `internal/worker` — declarative worker profiles (`codex`, `grok`, `agy`) and screen/hook event extraction.
 - `internal/store` — single SQLite (WAL) store (`tasks`, `sessions`, `events`).
 - `internal/mcpserver` — concise stateless Streamable HTTP MCP server (6 tools).
-- `internal/hud` — lightweight local Web HUD and macOS notifications.
+- `internal/hud` — lightweight local Web HUD, SSE, batch ANSI inspect, space feed, read-only Git diff, and macOS notifications.
+- `plugins/dsh-agent-bridge` — optional DeepSeek Harness Single-Space Workbench plugin (ESM Host + TypeScript/JSX compiled via dev-only `esbuild` to zero-runtime-dep `client.js`).
 
 ## Engineering guardrails (0→1 discipline)
 
@@ -25,9 +26,9 @@ Before editing, check the working directory, Git branch, uncommitted changes, an
 
 ## DevNorm workflow & quality checks
 
-- Route non-trivial tasks with `dn route --task "<summary>"` and follow its `class` (`direct` vs `formal`) and listed micro-cards.
-- Add or update focused tests when behavior changes (`go test -race ./internal/... ./cmd/...`). Never weaken existing test assertions (`dn guard tests`).
-- Before finishing, run `go run ./tools/check` (`gofmt`, `go vet`, `golangci-lint`, `go test -race`) with zero errors; run `dn gate commit` before committing and `dn report check` when closing formal reviews.
+- Route non-trivial tasks with `dn route --task "<summary>"`. Changes touching MCP 6-tool contracts, SQLite schema/migrations, trust/path boundaries (e.g., `/api/space/git`, `host-rpc.js`, `LocalhostGuard`), or core DSH UI journeys MUST follow `formal` (`prior_review` before runtime code + `.worktrees/<task>` branch + `dn candidate pin` + fresh-context non-author `dn review open/sign` + `dn gate integrate --base main`).
+- Add or update focused tests when behavior changes (`go test -race ./internal/... ./cmd/...` and `node --test plugins/dsh-agent-bridge/index.test.mjs`). Never weaken existing test assertions (`dn guard tests`).
+- Before finishing, run `go run ./tools/check` (Go checks + DSH plugin tests/typecheck/build-drift) with zero errors; run `dn gate commit` before committing, `dn gate integrate --base main` (`go run ./tools/check full`, including `govulncheck`) before integrating to `main`, and `dn report check` when closing formal reviews.
 - Use `go run ./tools/check fmt` to format and `go run ./tools/check vuln` before releases.
 - Run a fresh-context read-only review for package-boundary, protocol, or security-sensitive changes.
 

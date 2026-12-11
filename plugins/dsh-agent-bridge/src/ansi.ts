@@ -12,7 +12,7 @@ export interface AnsiSpan {
 export type AnsiLine = AnsiSpan[];
 
 // WCAG 2.2 AA contrast-calibrated 16-color palettes (>= 4.5:1 on light #f8fafc and dark #0f172a).
-const LIGHT_16: readonly string[] = [
+export const LIGHT_16: readonly string[] = [
   '#1e293b', // 0 black
   '#b91c1c', // 1 red
   '#15803d', // 2 green
@@ -31,8 +31,8 @@ const LIGHT_16: readonly string[] = [
   '#0f172a', // 15 bright white (deep ink on light bg)
 ];
 
-const DARK_16: readonly string[] = [
-  '#64748b', // 0 black (visible slate on dark bg)
+export const DARK_16: readonly string[] = [
+  '#94a3b8', // 0 black (WCAG AA >= 4.5:1 slate on dark #0f172a)
   '#f87171', // 1 red
   '#4ade80', // 2 green
   '#facc15', // 3 yellow
@@ -40,7 +40,7 @@ const DARK_16: readonly string[] = [
   '#c084fc', // 5 magenta
   '#22d3ee', // 6 cyan
   '#e2e8f0', // 7 white
-  '#94a3b8', // 8 bright black
+  '#cbd5e1', // 8 bright black (distinct lighter slate on dark bg)
   '#fca5a5', // 9 bright red
   '#86efac', // 10 bright green
   '#fde047', // 11 bright yellow

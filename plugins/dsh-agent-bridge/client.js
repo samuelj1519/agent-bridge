@@ -2340,8 +2340,8 @@ window.__ModuleLoader__.load({
       // 15 bright white (deep ink on light bg)
     ];
     var DARK_16 = [
-      "#64748b",
-      // 0 black (visible slate on dark bg)
+      "#94a3b8",
+      // 0 black (WCAG AA >= 4.5:1 slate on dark #0f172a)
       "#f87171",
       // 1 red
       "#4ade80",
@@ -2356,8 +2356,8 @@ window.__ModuleLoader__.load({
       // 6 cyan
       "#e2e8f0",
       // 7 white
-      "#94a3b8",
-      // 8 bright black
+      "#cbd5e1",
+      // 8 bright black (distinct lighter slate on dark bg)
       "#fca5a5",
       // 9 bright red
       "#86efac",
