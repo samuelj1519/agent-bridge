@@ -790,6 +790,19 @@ export function apply(ctx, config = {}) {
             );
             return { ok: true, value: out };
           }
+          case 'agentBridge/taskPlan': {
+            const payload = {
+              task_id: body.task_id || body.taskId,
+            };
+            if (body.node_id || body.nodeId) {
+              payload.node_id = body.node_id || body.nodeId;
+              payload.status = body.status;
+            } else if (Array.isArray(body.plan_nodes || body.planNodes)) {
+              payload.plan_nodes = body.plan_nodes || body.planNodes;
+            }
+            const out = await bridge.request('POST', '/api/task/plan', payload, signal);
+            return { ok: true, value: out };
+          }
           case 'agentBridge/spaceFeed': {
             const dshSid = String(body.dshSessionId || '');
             const cwd = String(body.cwd || '').trim();

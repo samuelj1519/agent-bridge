@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   status          TEXT NOT NULL DEFAULT 'active',
   handoff_summary TEXT NOT NULL DEFAULT '',
   last_user_agent TEXT NOT NULL DEFAULT '',
+  plan_json       TEXT NOT NULL DEFAULT '',
   created_at      INTEGER NOT NULL,
   updated_at      INTEGER NOT NULL
 );
@@ -69,6 +70,7 @@ type Task struct {
 	Status         string
 	HandoffSummary string
 	LastUserAgent  string
+	PlanJSON       string
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
 }
@@ -132,10 +134,74 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
+	if err := migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
 	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
 		_ = os.Chmod(path, 0o600)
 	}
 	return &Store{db: db}, nil
+}
+
+func migrate(ctx context.Context, db *sql.DB) error {
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version;").Scan(&version); err != nil {
+		return fmt.Errorf("read user_version: %w", err)
+	}
+	if version >= 1 {
+		return nil
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin migration tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	hasPlanJSON, err := tableHasColumn(ctx, tx, "tasks", "plan_json")
+	if err != nil {
+		return err
+	}
+	if !hasPlanJSON {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE tasks ADD COLUMN plan_json TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("add tasks.plan_json: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 1;`); err != nil {
+		return fmt.Errorf("set user_version=1: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration tx: %w", err)
+	}
+	return nil
+}
+
+func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(`+table+`);`)
+	if err != nil {
+		return false, fmt.Errorf("pragma table_info(%s): %w", table, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			cid        int
+			name, ctyp string
+			notNull    int
+			dflt       sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &ctyp, &notNull, &dflt, &pk); err != nil {
+			return false, fmt.Errorf("scan table_info(%s): %w", table, err)
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("iterate table_info(%s): %w", table, err)
+	}
+	return false, nil
 }
 
 // Close closes the underlying SQLite connection.
@@ -156,9 +222,9 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (Task, error) {
 		t.Status = "active"
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO tasks (id, title, goal, workspace_dir, status, handoff_summary, last_user_agent, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.Title, t.Goal, t.WorkspaceDir, t.Status, t.HandoffSummary, t.LastUserAgent,
+		INSERT INTO tasks (id, title, goal, workspace_dir, status, handoff_summary, last_user_agent, plan_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.Title, t.Goal, t.WorkspaceDir, t.Status, t.HandoffSummary, t.LastUserAgent, t.PlanJSON,
 		t.CreatedAt.UnixMilli(), t.UpdatedAt.UnixMilli(),
 	)
 	if err != nil {
@@ -170,7 +236,7 @@ func (s *Store) CreateTask(ctx context.Context, t Task) (Task, error) {
 // GetTask fetches one task by ID.
 func (s *Store) GetTask(ctx context.Context, id string) (Task, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, title, goal, workspace_dir, status, handoff_summary, last_user_agent, created_at, updated_at
+		SELECT id, title, goal, workspace_dir, status, handoff_summary, last_user_agent, plan_json, created_at, updated_at
 		FROM tasks WHERE id = ?`, id)
 	return scanTask(row)
 }
@@ -178,7 +244,7 @@ func (s *Store) GetTask(ctx context.Context, id string) (Task, error) {
 // ListTasks returns tasks ordered by most recently updated first.
 func (s *Store) ListTasks(ctx context.Context, includeDone bool) ([]Task, error) {
 	query := `
-		SELECT id, title, goal, workspace_dir, status, handoff_summary, last_user_agent, created_at, updated_at
+		SELECT id, title, goal, workspace_dir, status, handoff_summary, last_user_agent, plan_json, created_at, updated_at
 		FROM tasks`
 	if !includeDone {
 		query += ` WHERE status != 'done'`
@@ -237,6 +303,23 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, id, status string) error {
 	n, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("task status rows affected: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateTaskPlan updates a task's serialized emergent DAG plan_json.
+func (s *Store) UpdateTaskPlan(ctx context.Context, id, planJSON string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET plan_json = ?, updated_at = ? WHERE id = ?`,
+		planJSON, time.Now().UTC().UnixMilli(), id)
+	if err != nil {
+		return fmt.Errorf("update task plan: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("task plan rows affected: %w", err)
 	}
 	if n == 0 {
 		return ErrNotFound
@@ -678,7 +761,7 @@ func scanTask(r rowScanner) (Task, error) {
 		createdMs, updatedMs int64
 	)
 	if err := r.Scan(&t.ID, &t.Title, &t.Goal, &t.WorkspaceDir, &t.Status,
-		&t.HandoffSummary, &t.LastUserAgent, &createdMs, &updatedMs); err != nil {
+		&t.HandoffSummary, &t.LastUserAgent, &t.PlanJSON, &createdMs, &updatedMs); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Task{}, ErrNotFound
 		}

@@ -37,6 +37,14 @@ export interface SessionSummary {
   alert?: AlertCard;
 }
 
+export interface PlanNode {
+  id: string;
+  label: string;
+  status?: 'pending' | 'running' | 'done' | 'failed' | 'skipped' | string;
+  session_id?: string;
+  depends_on?: string[];
+}
+
 export interface TaskSummary {
   id: string;
   title: string;
@@ -45,6 +53,7 @@ export interface TaskSummary {
   status: string;
   handoff_summary?: string;
   last_user_agent?: string;
+  plan_nodes?: PlanNode[];
 }
 
 export interface TimelineEntry {
@@ -223,6 +232,7 @@ export interface WorkbenchStore {
   refreshSpaceGit: (cwd: string) => Promise<void>;
   loadGitFileDiff: (cwd: string, file: string) => Promise<SpaceGitFileDiff>;
   addChatReceipt: (text: string, isError?: boolean) => void;
+  patchTaskPlanNode: (taskId: string, nodeId: string, status: string) => Promise<void>;
   startWorker: (input: StartWorkerInput) => Promise<{ session_id?: string; task_id?: string }>;
   stopSession: (sessionId: string) => Promise<void>;
   saveHandoff: (sessionId: string, handoffNote: string) => Promise<void>;

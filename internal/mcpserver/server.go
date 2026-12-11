@@ -25,7 +25,7 @@ func NewMCPServer(hub *Hub, version string) *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "bridge_status",
-		Description: "List active tasks, worker sessions, pending approvals/failures, and handoff notes. Call first when resuming or switching User Agents.",
+		Description: "List active tasks, worker sessions, alerts, and handoff notes.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in StatusInput) (*mcp.CallToolResult, StatusOutput, error) {
 		out, err := hub.Status(ctx, in)
 		return nil, out, err
@@ -33,7 +33,7 @@ func NewMCPServer(hub *Hub, version string) *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "bridge_start",
-		Description: "Launch a worker agent (codex, grok, agy) in a local terminal manager for a task.",
+		Description: "Launch a worker agent (codex, grok, agy) in a local manager.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in StartInput) (*mcp.CallToolResult, StartOutput, error) {
 		in.UserAgent = resolveClientUserAgent(req, in.UserAgent)
 		out, err := hub.Start(ctx, in)
@@ -42,7 +42,7 @@ func NewMCPServer(hub *Hub, version string) *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "bridge_send",
-		Description: "Send a follow-up prompt to a running worker session. Refuses blind text when waiting on approval.",
+		Description: "Send follow-up text to a worker; refuses blind text while awaiting approval.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SendInput) (*mcp.CallToolResult, SendOutput, error) {
 		out, err := hub.Send(ctx, in)
 		return nil, out, err
@@ -50,7 +50,7 @@ func NewMCPServer(hub *Hub, version string) *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "bridge_approve",
-		Description: "Respond to a worker approval prompt (approve_once, approve_session, deny, custom_keys), guarded by expected_screen_hash.",
+		Description: "Respond to an approval prompt guarded by expected_screen_hash.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ApproveInput) (*mcp.CallToolResult, ApproveOutput, error) {
 		out, err := hub.Approve(ctx, in)
 		if err != nil && (out.FreshScreen != "" || out.AttachCmd != "") {
@@ -73,7 +73,7 @@ func NewMCPServer(hub *Hub, version string) *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "bridge_inspect",
-		Description: "Read cleaned recent screen output for a session, optionally save a task handoff_note, update task_status, or stop the worker.",
+		Description: "Read worker screen, save handoff_note/task_status/plan_nodes, or stop worker.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in InspectInput) (*mcp.CallToolResult, InspectOutput, error) {
 		in.UserAgent = resolveClientUserAgent(req, in.UserAgent)
 		out, err := hub.Inspect(ctx, in)
@@ -82,7 +82,7 @@ func NewMCPServer(hub *Hub, version string) *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "bridge_watch",
-		Description: "Wait in real time for a task or session to need approval/input, fail, finish a turn, or exit.",
+		Description: "Wait for a worker to need approval/input, fail, finish a turn, or exit.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in WatchInput) (*mcp.CallToolResult, WatchOutput, error) {
 		out, err := hub.Watch(ctx, in)
 		return nil, out, err

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -202,5 +203,58 @@ func TestReconcileMissingSessionsAndRecycledNativeID(t *testing.T) {
 	})
 	if err != nil || recovered.TaskID != "task-old" || recovered.WorkerKind != "codex" {
 		t.Fatalf("recovering from failed lost task/worker binding: %+v, err=%v", recovered, err)
+	}
+}
+
+func TestLegacySchemaMigrationToUserVersion1(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy.sqlite")
+
+	// Create a pre-v1 database without tasks.plan_json (user_version = 0) and seed an existing row.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	legacySQL := `
+CREATE TABLE tasks (
+  id              TEXT PRIMARY KEY,
+  title           TEXT NOT NULL,
+  goal            TEXT NOT NULL,
+  workspace_dir   TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'active',
+  handoff_summary TEXT NOT NULL DEFAULT '',
+  last_user_agent TEXT NOT NULL DEFAULT '',
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+INSERT INTO tasks (id, title, goal, workspace_dir, status, created_at, updated_at)
+VALUES ('t-legacy', 'Legacy', 'Keep working', '/repo', 'active', 1000, 1000);
+`
+	if _, err := rawDB.ExecContext(ctx, legacySQL); err != nil {
+		t.Fatalf("seed legacy db: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// Opening with Store must seamlessly migrate to user_version = 1 and preserve existing tasks.
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open(legacy): %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var ver int
+	if err := st.db.QueryRowContext(ctx, "PRAGMA user_version;").Scan(&ver); err != nil || ver != 1 {
+		t.Fatalf("user_version = %d, err=%v; want 1", ver, err)
+	}
+	got, err := st.GetTask(ctx, "t-legacy")
+	if err != nil || got.Title != "Legacy" || got.PlanJSON != "" {
+		t.Fatalf("migrated task = %+v, err=%v", got, err)
+	}
+	if err := st.UpdateTaskPlan(ctx, "t-legacy", `[{"id":"n1","label":"Step 1","status":"pending"}]`); err != nil {
+		t.Fatalf("UpdateTaskPlan: %v", err)
+	}
+	got2, err := st.GetTask(ctx, "t-legacy")
+	if err != nil || got2.PlanJSON == "" {
+		t.Fatalf("reloaded migrated task = %+v, err=%v", got2, err)
 	}
 }

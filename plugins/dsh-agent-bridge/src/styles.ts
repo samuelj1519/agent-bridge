@@ -373,4 +373,48 @@ export const CSS_TEXT = `
     color: var(--dsw-alias-text-primary, inherit); font-size: 12px; cursor: pointer; text-align: left;
   }
   .ab-mention-item:hover { background: var(--dsw-alias-bg-hover, rgba(128,128,128,0.12)); }
+
+  .ab-dag-strip {
+    display: flex; flex-direction: column; flex-shrink: 0;
+    border-bottom: 1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,0.18));
+    background: var(--dsw-alias-bg-subtle, rgba(128,128,128,0.03));
+  }
+  .ab-dag-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 4px 12px;
+  }
+  .ab-dag-title { font-size: 11px; font-weight: 600; color: var(--dsw-alias-text-secondary, #64748b); }
+  .ab-dag-scroll {
+    overflow-x: auto; padding: 0 10px 6px;
+  }
+  .ab-dag-canvas { position: relative; }
+  .ab-dag-svg { position: absolute; inset: 0; pointer-events: none; }
+  .ab-dag-edge {
+    fill: none; stroke: var(--dsw-alias-border-subtle, rgba(100,116,139,0.55)); stroke-width: 1.5;
+  }
+  .ab-dag-node {
+    position: absolute; box-sizing: border-box;
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 0 6px 0 8px; border-radius: 7px; font-size: 11px; font-weight: 500;
+    border: 1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,0.32));
+    background: var(--dsw-alias-bg-surface, #ffffff);
+    color: var(--dsw-alias-text-primary, inherit);
+    cursor: pointer; user-select: none;
+  }
+  body[data-ds-dark-theme] .ab-dag-node {
+    background: var(--dsw-alias-bg-elevated, #1e293b);
+  }
+  .ab-dag-node.running { border-color: rgba(59,130,246,0.65); }
+  .ab-dag-node.needs_approval { border-color: rgba(245,158,11,0.75); }
+  .ab-dag-node.failed { border-color: rgba(239,68,68,0.7); }
+  .ab-dag-node.done { border-color: rgba(16,185,129,0.6); }
+  .ab-dag-node.skipped { opacity: 0.62; text-decoration: line-through; }
+  .ab-dag-node.selected { box-shadow: 0 0 0 1.5px var(--dsw-alias-accent-bg, #2563eb); }
+  .ab-dag-more {
+    border: none; background: transparent; color: var(--dsw-alias-text-secondary, #64748b);
+    padding: 0 2px; font-size: 12px; line-height: 1; cursor: pointer;
+  }
+  .ab-dag-actions {
+    display: flex; align-items: center; gap: 6px; padding: 4px 2px 2px; flex-wrap: wrap;
+  }
 `;

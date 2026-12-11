@@ -428,6 +428,21 @@ export function createWorkbenchStore(ctx: DshClientContext): WorkbenchStore {
     setState({ chatReceipts: [...state.chatReceipts.slice(-19), receipt] });
   };
 
+  const patchTaskPlanNode = async (taskId: string, nodeId: string, status: string) => {
+    const zh = state.lang === 'zh';
+    const out = await rpc<{ plan_nodes?: WorkbenchState['tasks'][number]['plan_nodes'] }>('agentBridge/taskPlan', {
+      task_id: taskId,
+      node_id: nodeId,
+      status,
+    });
+    if (Array.isArray(out?.plan_nodes)) {
+      const nextTasks = state.tasks.map((t) => (t.id === taskId ? { ...t, plan_nodes: out.plan_nodes } : t));
+      setState({ tasks: nextTasks });
+    }
+    showToast(zh ? '已更新协作节点状态' : 'Updated flow node');
+    await refresh();
+  };
+
   const startWorker = async (input: StartWorkerInput) => {
     const zh = state.lang === 'zh';
     const out = await rpc<{ session_id?: string; task_id?: string }>('agentBridge/start', {
@@ -660,6 +675,7 @@ export function createWorkbenchStore(ctx: DshClientContext): WorkbenchStore {
     refreshSpaceGit,
     loadGitFileDiff,
     addChatReceipt,
+    patchTaskPlanNode,
     startWorker,
     stopSession,
     saveHandoff,

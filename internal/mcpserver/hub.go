@@ -24,7 +24,7 @@ const approvalHashLines = 25
 // Signal is a real-time state notification emitted by Hub for watch waiters, SSE, and OS alerts.
 type Signal struct {
 	Seq       int64         `json:"seq,omitempty"`
-	SessionID string        `json:"session_id"`
+	SessionID string        `json:"session_id,omitempty"`
 	TaskID    string        `json:"task_id,omitempty"`
 	State     manager.State `json:"state"`
 	ExitCode  *int          `json:"exit_code,omitempty"`
@@ -47,6 +47,7 @@ type Hub struct {
 	nextID            int
 	subscribed        map[string]bool
 	sessionLocks      map[string]*sync.Mutex
+	taskLocks         map[string]*sync.Mutex
 	progressBySession map[string]string
 	approvalGrace     map[string]approvalGraceEntry
 }
@@ -71,6 +72,7 @@ func NewHub(st *store.Store, adapters ...manager.Adapter) *Hub {
 		waiters:           make(map[int]chan Signal),
 		subscribed:        make(map[string]bool),
 		sessionLocks:      make(map[string]*sync.Mutex),
+		taskLocks:         make(map[string]*sync.Mutex),
 		progressBySession: make(map[string]string),
 		approvalGrace:     make(map[string]approvalGraceEntry),
 	}
@@ -428,21 +430,22 @@ func (h *Hub) Sync(ctx context.Context) ([]manager.Endpoint, error) {
 
 // StatusInput is the parameter struct for bridge_status.
 type StatusInput struct {
-	TaskID          string `json:"task_id,omitempty" jsonschema:"optional task ID filter"`
-	OnlyAlerts      bool   `json:"only_alerts,omitempty" jsonschema:"return only sessions needing approval, input, or attention"`
+	TaskID          string `json:"task_id,omitempty" jsonschema:"task ID filter"`
+	OnlyAlerts      bool   `json:"only_alerts,omitempty" jsonschema:"alerts only"`
 	IncludeDone     bool   `json:"-"`
 	IncludeProgress bool   `json:"-"`
 }
 
 // TaskSummary is the compact task view returned to User Agents.
 type TaskSummary struct {
-	ID             string `json:"id"`
-	Title          string `json:"title"`
-	Goal           string `json:"goal"`
-	WorkspaceDir   string `json:"workspace_dir"`
-	Status         string `json:"status"`
-	HandoffSummary string `json:"handoff_summary,omitempty"`
-	LastUserAgent  string `json:"last_user_agent,omitempty"`
+	ID             string     `json:"id"`
+	Title          string     `json:"title"`
+	Goal           string     `json:"goal"`
+	WorkspaceDir   string     `json:"workspace_dir"`
+	Status         string     `json:"status"`
+	HandoffSummary string     `json:"handoff_summary,omitempty"`
+	LastUserAgent  string     `json:"last_user_agent,omitempty"`
+	PlanNodes      []PlanNode `json:"plan_nodes,omitempty"`
 }
 
 // SessionSummary is the compact session view returned to User Agents.
@@ -503,6 +506,7 @@ func (h *Hub) Status(ctx context.Context, in StatusInput) (StatusOutput, error) 
 			Status:         t.Status,
 			HandoffSummary: t.HandoffSummary,
 			LastUserAgent:  t.LastUserAgent,
+			PlanNodes:      decodePlanJSON(t.PlanJSON),
 		})
 	}
 
@@ -602,13 +606,13 @@ func (h *Hub) Status(ctx context.Context, in StatusInput) (StatusOutput, error) 
 
 // StartInput is the parameter struct for bridge_start.
 type StartInput struct {
-	Worker    string `json:"worker" jsonschema:"worker agent: codex, grok, or agy"`
-	Cwd       string `json:"cwd" jsonschema:"absolute workspace directory"`
-	Prompt    string `json:"prompt" jsonschema:"initial task instruction for the worker"`
-	TaskID    string `json:"task_id,omitempty" jsonschema:"existing task ID to attach this session to"`
-	Title     string `json:"title,omitempty" jsonschema:"short human title for the task/session"`
-	Manager   string `json:"manager,omitempty" jsonschema:"optional manager kind (default: herdr-core)"`
-	UserAgent string `json:"user_agent,omitempty" jsonschema:"optional caller label (codex, dsh, antigravity)"`
+	Worker    string `json:"worker" jsonschema:"codex, grok, or agy"`
+	Cwd       string `json:"cwd" jsonschema:"absolute workspace dir"`
+	Prompt    string `json:"prompt" jsonschema:"initial instruction"`
+	TaskID    string `json:"task_id,omitempty" jsonschema:"existing task ID"`
+	Title     string `json:"title,omitempty" jsonschema:"short title"`
+	Manager   string `json:"manager,omitempty" jsonschema:"herdr-core, herdr, or rex"`
+	UserAgent string `json:"user_agent,omitempty" jsonschema:"caller label"`
 }
 
 // StartOutput is returned by bridge_start.
@@ -732,9 +736,9 @@ func (h *Hub) Start(ctx context.Context, in StartInput) (StartOutput, error) {
 
 // SendInput is the parameter struct for bridge_send.
 type SendInput struct {
-	SessionID      string `json:"session_id" jsonschema:"target Bridge session ID"`
-	Text           string `json:"text" jsonschema:"instruction or reply text to send"`
-	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"optional dedup key to prevent duplicate sends on retry"`
+	SessionID      string `json:"session_id" jsonschema:"session ID"`
+	Text           string `json:"text" jsonschema:"instruction text"`
+	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"dedup key"`
 }
 
 // SendOutput is returned by bridge_send.
@@ -803,10 +807,10 @@ func (h *Hub) Send(ctx context.Context, in SendInput) (SendOutput, error) {
 
 // ApproveInput is the parameter struct for bridge_approve.
 type ApproveInput struct {
-	SessionID          string   `json:"session_id" jsonschema:"target Bridge session ID"`
+	SessionID          string   `json:"session_id" jsonschema:"session ID"`
 	Decision           string   `json:"decision" jsonschema:"approve_once, approve_session, deny, or custom_keys"`
-	ExpectedScreenHash string   `json:"expected_screen_hash" jsonschema:"screen_hash observed before approving"`
-	CustomKeys         []string `json:"custom_keys,omitempty" jsonschema:"explicit keys when decision is custom_keys"`
+	ExpectedScreenHash string   `json:"expected_screen_hash" jsonschema:"observed screen_hash"`
+	CustomKeys         []string `json:"custom_keys,omitempty" jsonschema:"keys for custom_keys"`
 }
 
 // ApproveOutput is returned by bridge_approve.
@@ -909,13 +913,14 @@ func (h *Hub) Approve(ctx context.Context, in ApproveInput) (ApproveOutput, erro
 
 // InspectInput is the parameter struct for bridge_inspect.
 type InspectInput struct {
-	SessionID   string `json:"session_id" jsonschema:"target Bridge session ID"`
-	Lines       int    `json:"lines,omitempty" jsonschema:"cleaned tail lines to return (default 40)"`
-	HandoffNote string `json:"handoff_note,omitempty" jsonschema:"optional concise progress summary saved to the task for seamless User Agent switching"`
-	TaskStatus  string `json:"task_status,omitempty" jsonschema:"optional task status update: active, paused, or done"`
-	UserAgent   string `json:"user_agent,omitempty" jsonschema:"optional caller label when saving handoff_note"`
-	Stop        bool   `json:"stop,omitempty" jsonschema:"interrupt the running worker session"`
-	ForceKill   bool   `json:"force_kill,omitempty" jsonschema:"force-kill the terminal when stop is true"`
+	SessionID   string      `json:"session_id" jsonschema:"session ID"`
+	Lines       int         `json:"lines,omitempty" jsonschema:"tail lines (default 40)"`
+	HandoffNote string      `json:"handoff_note,omitempty" jsonschema:"task handoff note"`
+	TaskStatus  string      `json:"task_status,omitempty" jsonschema:"active, paused, or done"`
+	UserAgent   string      `json:"user_agent,omitempty" jsonschema:"caller label"`
+	Stop        bool        `json:"stop,omitempty" jsonschema:"interrupt worker"`
+	ForceKill   bool        `json:"force_kill,omitempty" jsonschema:"force-kill when stop=true"`
+	PlanNodes   *[]PlanNode `json:"plan_nodes,omitempty" jsonschema:"optional task DAG nodes"`
 }
 
 // TimelineEntry is a compact milestone record for a session's activity stream.
@@ -1055,6 +1060,15 @@ func (h *Hub) InspectScreen(ctx context.Context, in InspectInput, wantANSI bool)
 			return InspectScreenOutput{}, errors.New("session is not bound to a task")
 		}
 		if err := h.SetTaskStatus(ctx, sess.TaskID, taskStatus); err != nil {
+			return InspectScreenOutput{}, err
+		}
+		savedTaskMeta = true
+	}
+	if in.PlanNodes != nil {
+		if sess.TaskID == "" {
+			return InspectScreenOutput{}, errors.New("session is not bound to a task")
+		}
+		if _, err := h.UpdateTaskPlan(ctx, sess.TaskID, *in.PlanNodes); err != nil {
 			return InspectScreenOutput{}, err
 		}
 		savedTaskMeta = true
@@ -1225,9 +1239,9 @@ func (h *Hub) InspectBatch(ctx context.Context, in InspectBatchInput) (InspectBa
 
 // WatchInput is the parameter struct for bridge_watch.
 type WatchInput struct {
-	SessionID  string `json:"session_id,omitempty" jsonschema:"optional Bridge session ID to watch"`
-	TaskID     string `json:"task_id,omitempty" jsonschema:"optional task ID to watch"`
-	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"max seconds to wait (default 30, max 120)"`
+	SessionID  string `json:"session_id,omitempty" jsonschema:"session ID filter"`
+	TaskID     string `json:"task_id,omitempty" jsonschema:"task ID filter"`
+	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"timeout sec (default 30, max 120)"`
 }
 
 // WatchOutput is returned by bridge_watch when an actionable event arrives or timeout elapses.

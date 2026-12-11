@@ -312,3 +312,37 @@ test('src/chatRouting.ts handles @all approval-skip, @worker disambiguation, and
   const diffLines = parseUnifiedDiff('diff --git a/a.go b/a.go\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx');
   assert.deepEqual(diffLines.map((l) => l.kind), ['meta', 'hunk', 'del', 'add', 'ctx']);
 });
+
+test('src/dag.ts hides without depends_on, computes Kahn layers/edges, and maps live session states', async () => {
+  const { hasEmergentDependencies, layoutMiniDag, effectiveNodeStatus } = await import('./src/dag.ts');
+
+  // 1. No dependencies -> strictly hidden (false).
+  assert.equal(hasEmergentDependencies([]), false);
+  assert.equal(hasEmergentDependencies([{ id: 'a', label: 'Explore' }, { id: 'b', label: 'Fix' }]), false);
+
+  // 2. With valid depends_on -> emerges and layers topologically.
+  const nodes = [
+    { id: 'design', label: 'Design', status: 'done' },
+    { id: 'backend', label: 'Backend', status: 'pending', session_id: 's-be', depends_on: ['design'] },
+    { id: 'frontend', label: 'Frontend', status: 'skipped', session_id: 's-fe', depends_on: ['design'] },
+    { id: 'verify', label: 'Verify', status: 'pending', depends_on: ['backend', 'frontend'] },
+  ];
+  assert.equal(hasEmergentDependencies(nodes), true);
+
+  const layout = layoutMiniDag(nodes);
+  assert.equal(layout.nodes.length, 4);
+  assert.equal(layout.edges.length, 4);
+  const byId = Object.fromEntries(layout.nodes.map((ln) => [ln.node.id, ln]));
+  assert.equal(byId.design.layer, 0);
+  assert.equal(byId.backend.layer, 1);
+  assert.equal(byId.frontend.layer, 1);
+  assert.equal(byId.verify.layer, 2);
+
+  // 3. Live session state overrides pending/running, while explicit done/skipped overrides win.
+  const sessMap = new Map([
+    ['s-be', { id: 's-be', worker: 'codex', manager: 'herdr', native_id: 'p1', state: 'needs_approval' }],
+    ['s-fe', { id: 's-fe', worker: 'agy', manager: 'herdr', native_id: 'p2', state: 'working' }],
+  ]);
+  assert.equal(effectiveNodeStatus(nodes[1], sessMap), 'needs_approval');
+  assert.equal(effectiveNodeStatus(nodes[2], sessMap), 'skipped', 'manual skipped must not be overwritten by session state');
+});

@@ -140,6 +140,36 @@ func Mount(mux *http.ServeMux, hub *mcpserver.Hub, bearerToken string) {
 		writeJSON(w, map[string]any{"ok": err == nil, "task_id": in.TaskID, "status": in.Status}, err)
 	})))
 
+	mux.Handle("/api/task/plan", auth(bearerToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var in struct {
+			TaskID    string                `json:"task_id"`
+			NodeID    string                `json:"node_id,omitempty"`
+			Status    string                `json:"status,omitempty"`
+			PlanNodes *[]mcpserver.PlanNode `json:"plan_nodes,omitempty"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&in); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		var (
+			nodes []mcpserver.PlanNode
+			err   error
+		)
+		if strings.TrimSpace(in.NodeID) != "" {
+			nodes, err = hub.PatchTaskPlanNode(r.Context(), in.TaskID, in.NodeID, in.Status)
+		} else if in.PlanNodes != nil {
+			nodes, err = hub.UpdateTaskPlan(r.Context(), in.TaskID, *in.PlanNodes)
+		} else {
+			http.Error(w, "node_id or plan_nodes is required", http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": err == nil, "task_id": in.TaskID, "plan_nodes": nodes}, err)
+	})))
+
 	mux.Handle("/api/space/feed", auth(bearerToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

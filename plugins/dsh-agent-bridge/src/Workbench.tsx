@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { AuthLoginCard, WorkbenchApprovalCard } from './ApprovalCard.tsx';
 import { SpaceChatView } from './ChatView.tsx';
+import { MiniDagStrip } from './MiniDag.tsx';
 import { useWorkbench, withSpaceContext } from './store.ts';
 import { AnsiScreen, TerminalGridView } from './TerminalView.tsx';
 import type { ResolvedSpaceProps, WorkbenchStore } from './types.ts';
@@ -400,6 +401,19 @@ export function makeWorkbenchBody(store: WorkbenchStore) {
               </button>
             </div>
           </div>
+        ) : null}
+
+        {/* Process-Agnostic AI-Emergent Mini-DAG (strictly 0px hidden when no depends_on edges exist) */}
+        {snap.connected ? (
+          <MiniDagStrip
+            cwd={cwd}
+            sessions={spaceSessions}
+            selected={selected}
+            snap={snap}
+            zh={zh}
+            store={store}
+            onSelectSession={(sessionId) => store.selectSession(sessionId, cwd)}
+          />
         ) : null}
 
         {/* Single-Space Group Chat + Antigravity Git Diff View */}
