@@ -1,6 +1,7 @@
 /artifacts/
 /bin/
 /.worktrees/
+node_modules/
 .env
 .env.*
 .handoff

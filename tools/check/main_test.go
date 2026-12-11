@@ -83,6 +83,21 @@ func TestFormattingIncludesBuildVariants(t *testing.T) {
 	}
 }
 
+func TestGoFilesSkipsNodeModules(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	writeCheckFile(t, root, "main.go", "package main\n")
+	writeCheckFile(t, root, "plugins/dsh-agent-bridge/node_modules/pkg/unformatted.go", "package pkg\n\nfunc   Bad() {}\n")
+
+	paths, err := goFiles()
+	if err != nil {
+		t.Fatalf("goFiles() error = %v", err)
+	}
+	if !slices.Equal(paths, []string{"main.go"}) {
+		t.Fatalf("goFiles() = %v, want [main.go]", paths)
+	}
+}
+
 func writeCheckFile(t *testing.T, root, name, data string) {
 	t.Helper()
 	path := filepath.Join(root, filepath.FromSlash(name))

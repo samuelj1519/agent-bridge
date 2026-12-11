@@ -184,6 +184,7 @@ test('bundle manifest, locales, icon, and client.js syntax are valid', () => {
 
   // Compile-check client.js and verify it registers with window.__ModuleLoader__.load.
   const clientSrc = fs.readFileSync(path.join(__dirname, 'client.js'), 'utf8');
+  assert.ok(!clientSrc.includes('react/jsx-runtime'), 'client.js must not require react/jsx-runtime');
   let registered = null;
   const sandbox = {
     window: {
@@ -195,6 +196,25 @@ test('bundle manifest, locales, icon, and client.js syntax are valid', () => {
   vm.runInNewContext(clientSrc, sandbox, { filename: 'client.js' });
   assert.equal(registered?.id, '@local/dsh-agent-bridge');
   assert.equal(typeof registered?.factory, 'function');
+
+  // Execute factory(stubRequire) and assert DSH Cordis client plugin contract (inject + apply).
+  const requestedDeps = [];
+  const stubReact = {
+    createElement: (...args) => ({ $$args: args }),
+    Fragment: Symbol.for('react.fragment'),
+    useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+    useEffect: () => {},
+    useRef: (v) => ({ current: v }),
+    useMemo: (fn) => fn(),
+  };
+  const mod = registered.factory((dep) => {
+    requestedDeps.push(dep);
+    if (dep === 'react') return stubReact;
+    throw new Error(`unexpected external require: ${dep}`);
+  });
+  assert.deepEqual(Array.from(new Set(requestedDeps)), ['react']);
+  assert.deepEqual(Array.from(mod?.inject ?? []), ['slots', 'connection', 'sidebarRightTabs', 'sidebarRight']);
+  assert.equal(typeof mod?.apply, 'function');
 
   // Verify formatCompactFleet renders sorted sessions cleanly.
   const text = formatCompactFleet(

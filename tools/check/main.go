@@ -89,7 +89,7 @@ func goFiles() ([]string, error) {
 		}
 		if entry.IsDir() {
 			name := entry.Name()
-			if path != "." && (strings.HasPrefix(name, ".") || name == "artifacts" || name == "vendor") {
+			if path != "." && (strings.HasPrefix(name, ".") || name == "artifacts" || name == "vendor" || name == "node_modules") {
 				return filepath.SkipDir
 			}
 			return nil

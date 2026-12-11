@@ -4,6 +4,12 @@
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness Control Hub plugin for Agent Bridge (herdr-core, herdr, rex).",
+  "scripts": {
+    "build": "node scripts/build-client.mjs",
+    "check:build": "node scripts/build-client.mjs --check",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test index.test.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -34,5 +40,10 @@
         "@deepseek-ai/dsh-client-ui-tool"
       ]
     }
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.3",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
   }
 }
