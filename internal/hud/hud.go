@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,10 +37,30 @@ func Mount(mux *http.ServeMux, hub *mcpserver.Hub, bearerToken string) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		q := r.URL.Query()
 		out, err := hub.Status(r.Context(), mcpserver.StatusInput{
-			TaskID:     r.URL.Query().Get("task_id"),
-			OnlyAlerts: r.URL.Query().Get("only_alerts") == "1",
+			TaskID:          q.Get("task_id"),
+			OnlyAlerts:      q.Get("only_alerts") == "1",
+			IncludeDone:     q.Get("include_done") == "1",
+			IncludeProgress: q.Get("progress") == "1",
 		})
+		writeJSON(w, out, err)
+	})))
+
+	mux.Handle("/api/start", auth(bearerToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var in mcpserver.StartInput
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&in); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if strings.TrimSpace(in.UserAgent) == "" {
+			in.UserAgent = "hud"
+		}
+		out, err := hub.Start(r.Context(), in)
 		writeJSON(w, out, err)
 	})))
 
@@ -117,6 +138,41 @@ func Mount(mux *http.ServeMux, hub *mcpserver.Hub, bearerToken string) {
 		ch, unsub := hub.SubscribeSignals()
 		defer unsub()
 
+		writeSignal := func(sig mcpserver.Signal) {
+			data, err := json.Marshal(sig)
+			if err != nil {
+				return
+			}
+			if sig.Seq > 0 {
+				_, _ = fmt.Fprintf(w, "id: %d\n", sig.Seq)
+			}
+			_, _ = fmt.Fprintf(w, "event: update\ndata: %s\n\n", data)
+			flusher.Flush()
+		}
+
+		var lastSentSeq int64
+		sinceRaw := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+		if sinceRaw == "" {
+			sinceRaw = strings.TrimSpace(r.URL.Query().Get("since"))
+		}
+		if sinceSeq, err := strconv.ParseInt(sinceRaw, 10, 64); err == nil && sinceSeq > 0 {
+			if maxSeq, err := hub.MaxEventSeq(r.Context()); err == nil && sinceSeq > maxSeq {
+				// Client holds a sequence higher than the current DB (e.g., DB recreated);
+				// clamp to maxSeq so live events are never silently swallowed.
+				lastSentSeq = maxSeq
+			} else {
+				lastSentSeq = sinceSeq
+				if missed, err := hub.ReplaySignalsSince(r.Context(), sinceSeq, 100); err == nil {
+					for _, sig := range missed {
+						writeSignal(sig)
+						if sig.Seq > lastSentSeq {
+							lastSentSeq = sig.Seq
+						}
+					}
+				}
+			}
+		}
+
 		ticker := time.NewTicker(20 * time.Second)
 		defer ticker.Stop()
 
@@ -128,12 +184,13 @@ func Mount(mux *http.ServeMux, hub *mcpserver.Hub, bearerToken string) {
 				_, _ = fmt.Fprint(w, ": keepalive\n\n")
 				flusher.Flush()
 			case sig := <-ch:
-				data, err := json.Marshal(sig)
-				if err != nil {
+				if sig.Seq > 0 && sig.Seq <= lastSentSeq {
 					continue
 				}
-				_, _ = fmt.Fprintf(w, "event: update\ndata: %s\n\n", data)
-				flusher.Flush()
+				writeSignal(sig)
+				if sig.Seq > lastSentSeq {
+					lastSentSeq = sig.Seq
+				}
 			}
 		}
 	})))

@@ -140,3 +140,47 @@ func TestExtractAlert(t *testing.T) {
 		t.Fatalf("expected nil alert for working state, got %+v", ok)
 	}
 }
+
+func TestExtractProgressLine(t *testing.T) {
+	raw := "\x1b[32mRunning go test -race ./internal/...\x1b[0m\n──────────────\n❯\n"
+	got := ExtractProgressLine(raw)
+	if got != "Running go test -race ./internal/..." {
+		t.Fatalf("ExtractProgressLine() = %q; want meaningful status line", got)
+	}
+	if empty := ExtractProgressLine("──────\n$\n"); empty != "" {
+		t.Fatalf("ExtractProgressLine(decorative) = %q; want empty", empty)
+	}
+	// Regression: running-command footer "esc to cancel" with NO approval menu must NOT match deny.
+	runningScreen := "Running go test ./...\n──────────────\nesc to cancel    auto · Gemini 4 Neon"
+	if keys, ok := ResolveApprovalKeys(Profile{Name: "agy"}, "deny", runningScreen); ok {
+		t.Fatalf("ResolveApprovalKeys(deny on running footer) = %v, true; want false", keys)
+	}
+}
+
+func TestDetectInteractiveState(t *testing.T) {
+	// 1. Codex OAuth wrapped URL screen.
+	oauthScreen := "  If the link doesn't open automatically, press c to copy it:\n\n" +
+		"  https://auth.openai.com/oauth/authorize?response_type=code&client_id=abc\n" +
+		"  &state=xyz123\n\n" +
+		"  Press esc to cancel"
+	st, card := DetectInteractiveState(oauthScreen)
+	if st != manager.StateNeedsInput || card == nil || card.Category != "auth_login" {
+		t.Fatalf("DetectInteractiveState(oauth) = %q, %+v; want needs_input/auth_login", st, card)
+	}
+	if len(card.Suggestions) != 1 || card.Suggestions[0] != "https://auth.openai.com/oauth/authorize?response_type=code&client_id=abc&state=xyz123" {
+		t.Fatalf("rejoined oauth URL = %+v", card.Suggestions)
+	}
+
+	// 2. Codex numbered trust prompt when manager still reports idle.
+	trustScreen := "  Trust this folder?\n› 1. Yes, continue\n  2. No, quit\n  Press enter to continue"
+	st, card = DetectInteractiveState(trustScreen)
+	if st != manager.StateNeedsApproval || card == nil {
+		t.Fatalf("DetectInteractiveState(trust) = %q, %+v; want needs_approval", st, card)
+	}
+
+	// 3. Normal idle TUI screen must NOT false-positive.
+	idleScreen := "  All tests passed.\n──────────────\n>\n? for shortcuts    auto · Gemini 4 Neon"
+	if st, card := DetectInteractiveState(idleScreen); st != "" || card != nil {
+		t.Fatalf("DetectInteractiveState(idle) = %q, %+v; want empty", st, card)
+	}
+}

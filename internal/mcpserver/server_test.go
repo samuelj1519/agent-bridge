@@ -417,7 +417,33 @@ func TestPostApproveWatchDoesNotRefireAndTaskArchival(t *testing.T) {
 		t.Fatalf("Approve: %v", err)
 	}
 
-	// Immediate Watch after Approve must NOT return stale needs_approval.
+	// Immediate Watch and Status(Sync) after Approve must NOT revert back to stale needs_approval
+	// while the lagging backend still reports blocked on the exact same prompt screen.
+	fake.mu.Lock()
+	fake.sessions[0].State = manager.StateNeedsApproval
+	fake.mu.Unlock()
+	postApproveStatus, err := hub.Status(ctx, StatusInput{})
+	if err != nil || len(postApproveStatus.Sessions) != 1 || postApproveStatus.Sessions[0].State != string(manager.StateWorking) {
+		t.Fatalf("Status immediately after Approve = %+v, err=%v; want state=working (grace suppresses stale prompt)", postApproveStatus.Sessions, err)
+	}
+
+	// Once the screen changes to a genuinely new approval prompt, Status must surface needs_approval immediately.
+	fake.mu.Lock()
+	fake.screen = "Allow second command?\n› 1. Allow once\n  2. Deny"
+	fake.mu.Unlock()
+	newPromptStatus, err := hub.Status(ctx, StatusInput{})
+	if err != nil || len(newPromptStatus.Sessions) != 1 || newPromptStatus.Sessions[0].State != string(manager.StateNeedsApproval) {
+		t.Fatalf("Status on new prompt after Approve = %+v, err=%v; want state=needs_approval", newPromptStatus.Sessions, err)
+	}
+
+	// Re-approve the second prompt and confirm immediate Watch does not refire.
+	if _, err := hub.Approve(ctx, ApproveInput{
+		SessionID:          started.SessionID,
+		Decision:           "approve_once",
+		ExpectedScreenHash: newPromptStatus.Sessions[0].ScreenHash,
+	}); err != nil {
+		t.Fatalf("Approve(2): %v", err)
+	}
 	watchOut, err := hub.Watch(ctx, WatchInput{SessionID: started.SessionID, TimeoutSec: 1})
 	if err != nil || !watchOut.TimedOut {
 		t.Fatalf("Watch immediately after Approve = %+v, err=%v; want TimedOut=true (not stale needs_approval)", watchOut, err)

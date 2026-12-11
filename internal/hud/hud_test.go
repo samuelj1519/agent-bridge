@@ -118,15 +118,101 @@ func TestHUDRoutesSSEAndNotifier(t *testing.T) {
 		t.Fatalf("IngestHookEvent: %v", err)
 	}
 
+	var firstSeqLine string
 	foundUpdate := false
 	for scanner.Scan() {
-		if strings.Contains(scanner.Text(), `"needs_approval"`) {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "id: ") {
+			firstSeqLine = strings.TrimPrefix(line, "id: ")
+		}
+		if strings.Contains(line, `"needs_approval"`) {
 			foundUpdate = true
 			break
 		}
 	}
-	if !foundUpdate {
-		t.Fatal("did not receive needs_approval SSE event")
+	if !foundUpdate || firstSeqLine == "" {
+		t.Fatalf("expected needs_approval SSE event with id, got found=%v id=%q", foundUpdate, firstSeqLine)
+	}
+
+	// Emit a second hook event and verify Last-Event-ID replay on a fresh SSE connection.
+	if _, err := hub.IngestHookEvent(ctx, mcpserver.HookEvent{
+		SessionID: "s-1",
+		State:     string(manager.StateIdle),
+		Detail:    "All tests passed",
+	}); err != nil {
+		t.Fatalf("IngestHookEvent 2: %v", err)
+	}
+	replayReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/events", nil)
+	if err != nil {
+		t.Fatalf("NewRequest replay: %v", err)
+	}
+	replayReq.Header.Set("Authorization", "Bearer hud-secret")
+	replayReq.Header.Set("Last-Event-ID", firstSeqLine)
+	replayResp, err := http.DefaultClient.Do(replayReq)
+	if err != nil {
+		t.Fatalf("GET /api/events replay: %v", err)
+	}
+	defer func() { _ = replayResp.Body.Close() }()
+	replayScan := bufio.NewScanner(replayResp.Body)
+	replayedIdle := false
+	for replayScan.Scan() {
+		if strings.Contains(replayScan.Text(), `"All tests passed"`) {
+			replayedIdle = true
+			break
+		}
+	}
+	if !replayedIdle {
+		t.Fatal("expected Last-Event-ID SSE replay to emit missed idle event")
+	}
+
+	// Verify Last-Event-ID > DB max seq does NOT swallow new live events.
+	futureReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/events", nil)
+	if err != nil {
+		t.Fatalf("NewRequest future replay: %v", err)
+	}
+	futureReq.Header.Set("Authorization", "Bearer hud-secret")
+	futureReq.Header.Set("Last-Event-ID", "999999")
+	futureResp, err := http.DefaultClient.Do(futureReq)
+	if err != nil {
+		t.Fatalf("GET /api/events future: %v", err)
+	}
+	defer func() { _ = futureResp.Body.Close() }()
+	futureScan := bufio.NewScanner(futureResp.Body)
+	if !futureScan.Scan() || !strings.Contains(futureScan.Text(), "connected") {
+		t.Fatalf("expected connected comment on future SSE, got %q", futureScan.Text())
+	}
+	if _, err := hub.IngestHookEvent(ctx, mcpserver.HookEvent{
+		SessionID: "s-1",
+		State:     string(manager.StateWorking),
+		Detail:    "Resumed after DB reset",
+	}); err != nil {
+		t.Fatalf("IngestHookEvent 3: %v", err)
+	}
+	gotFutureLive := false
+	for futureScan.Scan() {
+		if strings.Contains(futureScan.Text(), `"Resumed after DB reset"`) {
+			gotFutureLive = true
+			break
+		}
+	}
+	if !gotFutureLive {
+		t.Fatal("expected live SSE event even when Last-Event-ID exceeded DB max seq")
+	}
+
+	// /api/start requires auth and validates JSON payload.
+	startReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/start",
+		strings.NewReader(`{"worker":"codex","cwd":"relative/path","prompt":"hi"}`))
+	if err != nil {
+		t.Fatalf("NewRequest /api/start: %v", err)
+	}
+	startReq.Header.Set("Authorization", "Bearer hud-secret")
+	startResp, err := http.DefaultClient.Do(startReq)
+	if err != nil {
+		t.Fatalf("POST /api/start: %v", err)
+	}
+	_ = startResp.Body.Close()
+	if startResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /api/start invalid cwd = %d; want 400", startResp.StatusCode)
 	}
 
 	if _, err := st.CreateTask(ctx, store.Task{ID: "t-hud", Title: "HUD Task", Goal: "Test", WorkspaceDir: "/tmp"}); err != nil {
@@ -145,6 +231,21 @@ func TestHUDRoutesSSEAndNotifier(t *testing.T) {
 	_ = taskResp.Body.Close()
 	if taskResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/task/status = %d; want 200", taskResp.StatusCode)
+	}
+
+	// Verify include_done=1 returns the archived task.
+	doneReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/status?include_done=1&progress=1", nil)
+	if err != nil {
+		t.Fatalf("NewRequest include_done: %v", err)
+	}
+	doneReq.Header.Set("Authorization", "Bearer hud-secret")
+	doneResp, err := http.DefaultClient.Do(doneReq)
+	if err != nil {
+		t.Fatalf("GET /api/status?include_done=1: %v", err)
+	}
+	defer func() { _ = doneResp.Body.Close() }()
+	if doneResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/status?include_done=1 = %d; want 200", doneResp.StatusCode)
 	}
 
 	deadline := time.Now().Add(1 * time.Second)

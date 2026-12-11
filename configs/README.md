@@ -31,17 +31,33 @@ bearer_token_env_var = "AGENT_BRIDGE_TOKEN"
 
 ## 3. DeepSeek Harness（`dsh`）
 
-使用官方 `@deepseek-ai/dsh-mcp-client` 插件，在对应 profile 的 `cordis.yml` / `cordis.patch.yml` 中配置：
+### 方式 A（推荐）：一键安装原生交互插件 Bundle
+
+本仓库内置 [plugins/dsh-agent-bridge](../plugins/dsh-agent-bridge/) 插件包，安装后自动完成：
+- 连接本地 Streamable HTTP MCP（自动读取 `~/.agent-bridge/token`，无需手工抄令牌，`toolCallTimeoutMs: 130000`）；
+- 顶栏实时状态胶囊（L1）+ 输入框正上方急件审批/回复条（L2）+ 右侧 Fleet Dock 主从工作台（L3）+ 定制工具卡片 + 零 Token 斜杠命令（`/fleet` `/approve` `/watch` `/handoff`）+ 默认静默进度同步（`quiet`）与按 Task 可切换的自动汇合（`active`）。
+
+在 DeepSeek Harness 中通过 **Plugins → Add plugin** 选择本仓库下的 `plugins/dsh-agent-bridge` 目录，或使用 CLI：
+
+```sh
+dsh plugin --profile web add /path/to/agent-bridge/plugins/dsh-agent-bridge
+```
+
+### 方式 B：仅接入官方 MCP 客户端（纯工具模式）
+
+如果只需要纯 MCP 工具，可在对应 profile 的 `cordis.yml` / `cordis.patch.yml` 中配置官方 `@deepseek-ai/dsh-mcp-client`（注意 `dsh 0.2.2-rc.5` 要求 `transport: streamable-http`，且 `toolCallTimeoutMs` 建议设为 `130000` 以覆盖 `bridge_watch` 最大 120s 等待）：
 
 ```yaml
 - id: mcp-agent-bridge
   name: '@deepseek-ai/dsh-mcp-client'
   config:
     serverName: agent-bridge
-    transport: http
+    transport: streamable-http
     url: http://127.0.0.1:4792/mcp
+    toolCallTimeoutMs: 130000
     headers:
-      Authorization: 'Bearer <BRIDGE_TOKEN>'
+      Authorization: !!js >-
+        `Bearer ${process.getBuiltinModule('node:fs').readFileSync(process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:os').homedir(), '.agent-bridge', 'token'), 'utf8').trim()}`
 ```
 
 ## 4. 配套通用引导 Skill（可选）

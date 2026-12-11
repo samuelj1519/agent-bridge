@@ -23,11 +23,18 @@ const approvalHashLines = 25
 
 // Signal is a real-time state notification emitted by Hub for watch waiters, SSE, and OS alerts.
 type Signal struct {
+	Seq       int64         `json:"seq,omitempty"`
 	SessionID string        `json:"session_id"`
 	TaskID    string        `json:"task_id,omitempty"`
 	State     manager.State `json:"state"`
 	ExitCode  *int          `json:"exit_code,omitempty"`
 	Detail    string        `json:"detail,omitempty"`
+	Progress  string        `json:"progress,omitempty"`
+}
+
+type approvalGraceEntry struct {
+	until      time.Time
+	screenHash string
 }
 
 // Hub coordinates the local SQLite store, manager adapters, and live event fan-out.
@@ -35,11 +42,13 @@ type Hub struct {
 	store    *store.Store
 	adapters map[manager.Kind]manager.Adapter
 
-	mu           sync.Mutex
-	waiters      map[int]chan Signal
-	nextID       int
-	subscribed   map[string]bool
-	sessionLocks map[string]*sync.Mutex
+	mu                sync.Mutex
+	waiters           map[int]chan Signal
+	nextID            int
+	subscribed        map[string]bool
+	sessionLocks      map[string]*sync.Mutex
+	progressBySession map[string]string
+	approvalGrace     map[string]approvalGraceEntry
 }
 
 // SubscribeSignals returns a channel that receives live Signals until the returned cancel function is called.
@@ -57,12 +66,78 @@ func NewHub(st *store.Store, adapters ...manager.Adapter) *Hub {
 		}
 	}
 	return &Hub{
-		store:        st,
-		adapters:     m,
-		waiters:      make(map[int]chan Signal),
-		subscribed:   make(map[string]bool),
-		sessionLocks: make(map[string]*sync.Mutex),
+		store:             st,
+		adapters:          m,
+		waiters:           make(map[int]chan Signal),
+		subscribed:        make(map[string]bool),
+		sessionLocks:      make(map[string]*sync.Mutex),
+		progressBySession: make(map[string]string),
+		approvalGrace:     make(map[string]approvalGraceEntry),
 	}
+}
+
+func nativeSessionKey(kind manager.Kind, endpoint, nativeID string) string {
+	return string(kind) + "|" + endpoint + "|" + nativeID
+}
+
+func (h *Hub) setApprovalGrace(kind manager.Kind, endpoint, nativeID, screenHash string) {
+	key := nativeSessionKey(kind, endpoint, nativeID)
+	h.mu.Lock()
+	h.approvalGrace[key] = approvalGraceEntry{
+		until:      time.Now().UTC().Add(3 * time.Second),
+		screenHash: screenHash,
+	}
+	h.mu.Unlock()
+}
+
+func (h *Hub) clearApprovalGrace(kind manager.Kind, endpoint, nativeID string) {
+	key := nativeSessionKey(kind, endpoint, nativeID)
+	h.mu.Lock()
+	delete(h.approvalGrace, key)
+	h.mu.Unlock()
+}
+
+// suppressStaleApproval checks whether an incoming needs_approval state immediately after
+// Hub.Approve is still the same already-approved prompt waiting for the backend to settle.
+func (h *Hub) suppressStaleApproval(ctx context.Context, adapter manager.Adapter, ns manager.Session) bool {
+	key := nativeSessionKey(ns.Manager, ns.Endpoint, ns.NativeID)
+	h.mu.Lock()
+	entry, ok := h.approvalGrace[key]
+	if ok && time.Now().UTC().After(entry.until) {
+		delete(h.approvalGrace, key)
+		ok = false
+	}
+	h.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if adapter != nil {
+		if snap, err := adapter.ReadScreen(ctx, ns, approvalHashLines); err == nil {
+			if canonicalScreenHash(snap.Text) != entry.screenHash {
+				// Terminal moved to a genuinely new approval prompt — stop suppressing immediately.
+				h.clearApprovalGrace(ns.Manager, ns.Endpoint, ns.NativeID)
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (h *Hub) setSessionProgress(sessionID, progress string) {
+	p := strings.TrimSpace(progress)
+	if sessionID == "" || p == "" {
+		return
+	}
+	h.mu.Lock()
+	h.progressBySession[sessionID] = p
+	h.mu.Unlock()
+}
+
+func (h *Hub) getSessionProgress(sessionID string) string {
+	h.mu.Lock()
+	p := h.progressBySession[sessionID]
+	h.mu.Unlock()
+	return p
 }
 
 func (h *Hub) sessionLock(sessionID string) *sync.Mutex {
@@ -167,6 +242,14 @@ func (h *Hub) syncEndpoint(ctx context.Context, adapter manager.Adapter, ep mana
 	live := make(map[string]bool, len(sessions))
 	for _, ns := range sessions {
 		live[ns.NativeID] = true
+		state := ns.State
+		if state == manager.StateNeedsApproval {
+			if h.suppressStaleApproval(ctx, adapter, ns) {
+				state = manager.StateWorking
+			}
+		} else {
+			h.clearApprovalGrace(ns.Manager, ns.Endpoint, ns.NativeID)
+		}
 		_, _ = h.store.UpsertSession(ctx, store.Session{
 			ID:              newID("s"),
 			ManagerKind:     string(ns.Manager),
@@ -175,7 +258,7 @@ func (h *Hub) syncEndpoint(ctx context.Context, adapter manager.Adapter, ep mana
 			WorkerKind:      ns.Worker,
 			Title:           ns.Title,
 			Cwd:             ns.Cwd,
-			State:           string(ns.State),
+			State:           string(state),
 			AttachCmd:       ns.AttachCmd,
 			UpdatedAt:       ns.UpdatedAt,
 		})
@@ -186,6 +269,18 @@ func (h *Hub) syncEndpoint(ctx context.Context, adapter manager.Adapter, ep mana
 func (h *Hub) handleManagerEvent(ctx context.Context, ev manager.Event) {
 	if ev.NativeID == "" {
 		return
+	}
+	if ev.State == manager.StateNeedsApproval {
+		adapter := h.adapters[ev.Manager]
+		if h.suppressStaleApproval(ctx, adapter, manager.Session{
+			Manager:  ev.Manager,
+			Endpoint: ev.Endpoint,
+			NativeID: ev.NativeID,
+		}) {
+			return
+		}
+	} else if ev.State != "" {
+		h.clearApprovalGrace(ev.Manager, ev.Endpoint, ev.NativeID)
 	}
 	prev, prevErr := h.store.GetSessionByNative(ctx, string(ev.Manager), ev.Endpoint, ev.NativeID)
 	sess, err := h.store.UpsertSession(ctx, store.Session{
@@ -214,19 +309,78 @@ func (h *Hub) handleManagerEvent(ctx context.Context, ev manager.Event) {
 		payloadMap["exit_code"] = *ev.ExitCode
 	}
 	payload, _ := json.Marshal(payloadMap)
-	_, _, _ = h.store.AppendEvent(ctx, store.Event{
+	storedEv, _, _ := h.store.AppendEvent(ctx, store.Event{
 		SessionID:   sess.ID,
 		TaskID:      sess.TaskID,
 		Kind:        string(ev.Kind),
 		PayloadJSON: string(payload),
 	})
+	if detail := strings.TrimSpace(ev.Detail); detail != "" {
+		h.setSessionProgress(sess.ID, detail)
+	}
 	h.broadcast(Signal{
+		Seq:       storedEv.Seq,
 		SessionID: sess.ID,
 		TaskID:    sess.TaskID,
 		State:     ev.State,
 		ExitCode:  ev.ExitCode,
 		Detail:    ev.Detail,
+		Progress:  h.getSessionProgress(sess.ID),
 	})
+}
+
+// MaxEventSeq returns the latest persisted event sequence number (0 if empty).
+func (h *Hub) MaxEventSeq(ctx context.Context) (int64, error) {
+	return h.store.MaxEventSeq(ctx)
+}
+
+// ReplaySignalsSince reconstructs recent Signals persisted after afterSeq for SSE Last-Event-ID recovery.
+func (h *Hub) ReplaySignalsSince(ctx context.Context, afterSeq int64, limit int) ([]Signal, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	events, err := h.store.ListEventsSince(ctx, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Signal, 0, len(events))
+	for _, ev := range events {
+		if ev.SessionID == "" {
+			continue
+		}
+		var body struct {
+			State    string `json:"state"`
+			Detail   string `json:"detail"`
+			Decision string `json:"decision"`
+			ExitCode *int   `json:"exit_code"`
+		}
+		_ = json.Unmarshal([]byte(ev.PayloadJSON), &body)
+		st := manager.State(strings.TrimSpace(body.State))
+		detail := strings.TrimSpace(body.Detail)
+		if st == "" {
+			switch ev.Kind {
+			case "session_started":
+				st = manager.StateStarting
+			case "approval_resolved":
+				st = manager.StateWorking
+				if detail == "" {
+					detail = strings.TrimSpace(body.Decision)
+				}
+			default:
+				continue
+			}
+		}
+		out = append(out, Signal{
+			Seq:       ev.Seq,
+			SessionID: ev.SessionID,
+			TaskID:    ev.TaskID,
+			State:     st,
+			ExitCode:  body.ExitCode,
+			Detail:    detail,
+			Progress:  h.getSessionProgress(ev.SessionID),
+		})
+	}
+	return out, nil
 }
 
 func (h *Hub) broadcast(sig Signal) {
@@ -274,8 +428,10 @@ func (h *Hub) Sync(ctx context.Context) ([]manager.Endpoint, error) {
 
 // StatusInput is the parameter struct for bridge_status.
 type StatusInput struct {
-	TaskID     string `json:"task_id,omitempty" jsonschema:"optional task ID filter"`
-	OnlyAlerts bool   `json:"only_alerts,omitempty" jsonschema:"return only sessions needing approval, input, or attention"`
+	TaskID          string `json:"task_id,omitempty" jsonschema:"optional task ID filter"`
+	OnlyAlerts      bool   `json:"only_alerts,omitempty" jsonschema:"return only sessions needing approval, input, or attention"`
+	IncludeDone     bool   `json:"-"`
+	IncludeProgress bool   `json:"-"`
 }
 
 // TaskSummary is the compact task view returned to User Agents.
@@ -299,6 +455,8 @@ type SessionSummary struct {
 	Title      string            `json:"title"`
 	Cwd        string            `json:"cwd,omitempty"`
 	State      string            `json:"state"`
+	Progress   string            `json:"progress,omitempty"`
+	UpdatedAt  int64             `json:"updated_at,omitempty"`
 	ScreenHash string            `json:"screen_hash,omitempty"`
 	AttachCmd  string            `json:"attach_cmd"`
 	Alert      *worker.AlertCard `json:"alert,omitempty"`
@@ -326,14 +484,14 @@ func (h *Hub) Status(ctx context.Context, in StatusInput) (StatusOutput, error) 
 		managers = append(managers, fmt.Sprintf("%s@%s (%s)", ep.Kind, ep.Version, loc))
 	}
 
-	tasks, err := h.store.ListTasks(ctx, false)
+	tasks, err := h.store.ListTasks(ctx, in.IncludeDone)
 	if err != nil {
 		return StatusOutput{}, err
 	}
-	activeTaskIDs := make(map[string]bool, len(tasks))
+	visibleTaskIDs := make(map[string]bool, len(tasks))
 	taskViews := make([]TaskSummary, 0, len(tasks))
 	for _, t := range tasks {
-		activeTaskIDs[t.ID] = true
+		visibleTaskIDs[t.ID] = true
 		if in.TaskID != "" && t.ID != in.TaskID {
 			continue
 		}
@@ -352,14 +510,40 @@ func (h *Hub) Status(ctx context.Context, in StatusInput) (StatusOutput, error) 
 	if err != nil {
 		return StatusOutput{}, err
 	}
+
+	// When IncludeDone is false and no specific TaskID is requested, hide stale tasks
+	// whose sessions have all exited more than 2 hours ago so old history doesn't clutter the workspace.
+	if !in.IncludeDone && in.TaskID == "" {
+		hasLiveOrRecent := make(map[string]bool)
+		hasAnySession := make(map[string]bool)
+		for _, s := range sessions {
+			if s.TaskID == "" {
+				continue
+			}
+			hasAnySession[s.TaskID] = true
+			if manager.State(s.State) != manager.StateExited || time.Since(s.UpdatedAt) <= 2*time.Hour {
+				hasLiveOrRecent[s.TaskID] = true
+			}
+		}
+		filteredTasks := make([]TaskSummary, 0, len(taskViews))
+		for _, tv := range taskViews {
+			if hasAnySession[tv.ID] && !hasLiveOrRecent[tv.ID] {
+				delete(visibleTaskIDs, tv.ID)
+				continue
+			}
+			filteredTasks = append(filteredTasks, tv)
+		}
+		taskViews = filteredTasks
+	}
+
 	sessViews := make([]SessionSummary, 0, len(sessions))
 	for _, s := range sessions {
 		st := manager.State(s.State)
 		if in.TaskID == "" {
-			if s.TaskID != "" && !activeTaskIDs[s.TaskID] {
+			if s.TaskID != "" && !visibleTaskIDs[s.TaskID] {
 				continue
 			}
-			if s.TaskID == "" && st == manager.StateExited && time.Since(s.UpdatedAt) > 2*time.Hour {
+			if !in.IncludeDone && s.TaskID == "" && st == manager.StateExited && time.Since(s.UpdatedAt) > 2*time.Hour {
 				continue
 			}
 		}
@@ -368,6 +552,7 @@ func (h *Hub) Status(ctx context.Context, in StatusInput) (StatusOutput, error) 
 			continue
 		}
 		view := toSessionSummary(s)
+		view.Progress = h.getSessionProgress(s.ID)
 		if needsAttention {
 			if adapter, ok := h.adapters[manager.Kind(s.ManagerKind)]; ok {
 				if snap, err := adapter.ReadScreen(ctx, toManagerSession(s), approvalHashLines); err == nil {
@@ -375,8 +560,33 @@ func (h *Hub) Status(ctx context.Context, in StatusInput) (StatusOutput, error) 
 					view.ScreenHash = hash
 					_ = h.store.UpdateSessionScreenHash(ctx, s.ID, hash)
 					view.Alert = worker.ExtractAlert(st, snap.Text, nil, "")
+					if p := worker.ExtractProgressLine(snap.Text); p != "" {
+						h.setSessionProgress(s.ID, p)
+						view.Progress = p
+					}
 				} else {
 					view.Alert = worker.ExtractAlert(st, "", nil, "")
+				}
+			}
+		} else if in.IncludeProgress && (st == manager.StateWorking || st == manager.StateStarting || st == manager.StateIdle) {
+			if adapter, ok := h.adapters[manager.Kind(s.ManagerKind)]; ok {
+				if snap, err := adapter.ReadScreen(ctx, toManagerSession(s), approvalHashLines); err == nil {
+					if p := worker.ExtractProgressLine(snap.Text); p != "" {
+						h.setSessionProgress(s.ID, p)
+						view.Progress = p
+					}
+					// Screen-assisted interactive prompt detection (catches startup trust / OAuth /
+					// approval menus even when herdr/rex still report idle or working).
+					if detectedState, detectedAlert := worker.DetectInteractiveState(snap.Text); detectedState != "" {
+						ns := toManagerSession(s)
+						if detectedState != manager.StateNeedsApproval || !h.suppressStaleApproval(ctx, adapter, ns) {
+							hash := canonicalScreenHash(snap.Text)
+							view.State = string(detectedState)
+							view.ScreenHash = hash
+							view.Alert = detectedAlert
+							_ = h.store.UpdateSessionScreenHash(ctx, s.ID, hash)
+						}
+					}
 				}
 			}
 		}
@@ -470,12 +680,10 @@ func (h *Hub) Start(ctx context.Context, in StartInput) (StartOutput, error) {
 	// Preserve fast live subscription state (e.g., immediate approval prompt or crash)
 	// that arrived during this SpawnSession call, ignoring any stale prior row with a recycled native_id.
 	stateToSave := spawned.State
-	rebroadcastEarly := false
 	if existing, getErr := h.store.GetSessionByNative(ctx, string(spawned.Manager), spawned.Endpoint, spawned.NativeID); getErr == nil {
 		existingState := manager.State(existing.State)
 		if !existing.UpdatedAt.Before(spawnStartedAt) && isHigherPriorityStartState(existingState) && !isHigherPriorityStartState(spawned.State) {
 			stateToSave = existingState
-			rebroadcastEarly = true
 		}
 	}
 
@@ -496,19 +704,20 @@ func (h *Hub) Start(ctx context.Context, in StartInput) (StartOutput, error) {
 		return StartOutput{}, err
 	}
 	payload, _ := json.Marshal(map[string]any{"worker": prof.Name, "prompt": in.Prompt})
-	_, _, _ = h.store.AppendEvent(ctx, store.Event{
+	startEv, _, _ := h.store.AppendEvent(ctx, store.Event{
 		SessionID:   saved.ID,
 		TaskID:      taskID,
 		Kind:        "session_started",
 		PayloadJSON: string(payload),
 	})
-	if rebroadcastEarly {
-		h.broadcast(Signal{
-			SessionID: saved.ID,
-			TaskID:    taskID,
-			State:     stateToSave,
-		})
-	}
+	h.setSessionProgress(saved.ID, summarizeTitle(in.Prompt, prof.DisplayName))
+	h.broadcast(Signal{
+		Seq:       startEv.Seq,
+		SessionID: saved.ID,
+		TaskID:    taskID,
+		State:     stateToSave,
+		Progress:  h.getSessionProgress(saved.ID),
+	})
 
 	return StartOutput{
 		TaskID:    taskID,
@@ -660,20 +869,26 @@ func (h *Hub) Approve(ctx context.Context, in ApproveInput) (ApproveOutput, erro
 	if err := adapter.SendKeys(ctx, toManagerSession(sess), keys); err != nil {
 		return ApproveOutput{}, err
 	}
-	// Optimistically transition out of needs_approval so an immediate bridge_watch
-	// does not re-trigger on the approval prompt that was just resolved.
+	// Optimistically transition out of needs_approval and record a brief grace window
+	// so an immediate Status()/Sync() poll does not flip state back to needs_approval
+	// before the backend finishes processing the injected approval keys.
+	h.setApprovalGrace(manager.Kind(sess.ManagerKind), sess.ManagerEndpoint, sess.NativeID, hash)
 	_ = h.store.UpdateSessionState(ctx, sess.ID, string(manager.StateWorking), "")
-	h.broadcast(Signal{
-		SessionID: sess.ID,
-		TaskID:    sess.TaskID,
-		State:     manager.StateWorking,
-	})
 	payload, _ := json.Marshal(map[string]any{"decision": in.Decision, "keys": keys, "screen_hash": hash})
-	_, _, _ = h.store.AppendEvent(ctx, store.Event{
+	approveEv, _, _ := h.store.AppendEvent(ctx, store.Event{
 		SessionID:   sess.ID,
 		TaskID:      sess.TaskID,
 		Kind:        "approval_resolved",
 		PayloadJSON: string(payload),
+	})
+	h.setSessionProgress(sess.ID, "approved ("+in.Decision+")")
+	h.broadcast(Signal{
+		Seq:       approveEv.Seq,
+		SessionID: sess.ID,
+		TaskID:    sess.TaskID,
+		State:     manager.StateWorking,
+		Detail:    in.Decision,
+		Progress:  h.getSessionProgress(sess.ID),
 	})
 
 	return ApproveOutput{
@@ -696,12 +911,21 @@ type InspectInput struct {
 	ForceKill   bool   `json:"force_kill,omitempty" jsonschema:"force-kill the terminal when stop is true"`
 }
 
+// TimelineEntry is a compact milestone record for a session's activity stream.
+type TimelineEntry struct {
+	Seq       int64  `json:"seq"`
+	Kind      string `json:"kind"`
+	Summary   string `json:"summary"`
+	CreatedAt int64  `json:"created_at"`
+}
+
 // InspectOutput is returned by bridge_inspect.
 type InspectOutput struct {
 	Session     SessionSummary    `json:"session"`
 	Screen      string            `json:"screen"`
 	ScreenHash  string            `json:"screen_hash"`
 	Alert       *worker.AlertCard `json:"alert,omitempty"`
+	Timeline    []TimelineEntry   `json:"timeline,omitempty"`
 	HandoffNote string            `json:"handoff_note,omitempty"`
 	TaskStatus  string            `json:"task_status,omitempty"`
 	Stopped     bool              `json:"stopped,omitempty"`
@@ -759,11 +983,13 @@ func (h *Hub) Inspect(ctx context.Context, in InspectInput) (InspectOutput, erro
 	if readLines < approvalHashLines {
 		readLines = approvalHashLines
 	}
+	timeline := h.sessionTimeline(ctx, sess.ID, 15)
 	snap, err := adapter.ReadScreen(ctx, toManagerSession(sess), readLines)
 	if err != nil {
 		st := manager.State(sess.State)
 		if savedTaskMeta || stopped || st == manager.StateExited || st == manager.StateFailed {
 			view := toSessionSummary(sess)
+			view.Progress = h.getSessionProgress(sess.ID)
 			alert := worker.ExtractAlert(st, "", nil, "")
 			view.Alert = alert
 			return InspectOutput{
@@ -771,6 +997,7 @@ func (h *Hub) Inspect(ctx context.Context, in InspectInput) (InspectOutput, erro
 				Screen:      "(terminal closed; screen unavailable)",
 				ScreenHash:  sess.ScreenHash,
 				Alert:       alert,
+				Timeline:    timeline,
 				HandoffNote: strings.TrimSpace(in.HandoffNote),
 				TaskStatus:  taskStatus,
 				Stopped:     stopped,
@@ -784,7 +1011,21 @@ func (h *Hub) Inspect(ctx context.Context, in InspectInput) (InspectOutput, erro
 	displayScreen := worker.TailLines(snap.Text, lines)
 	view := toSessionSummary(sess)
 	view.ScreenHash = hash
+	if p := worker.ExtractProgressLine(snap.Text); p != "" {
+		h.setSessionProgress(sess.ID, p)
+		view.Progress = p
+	} else {
+		view.Progress = h.getSessionProgress(sess.ID)
+	}
 	alert := worker.ExtractAlert(manager.State(sess.State), snap.Text, nil, "")
+	if alert == nil && (manager.State(sess.State) == manager.StateIdle || manager.State(sess.State) == manager.StateWorking || manager.State(sess.State) == manager.StateStarting) {
+		if detectedState, detectedAlert := worker.DetectInteractiveState(snap.Text); detectedState != "" {
+			if detectedState != manager.StateNeedsApproval || !h.suppressStaleApproval(ctx, adapter, toManagerSession(sess)) {
+				view.State = string(detectedState)
+				alert = detectedAlert
+			}
+		}
+	}
 	view.Alert = alert
 
 	return InspectOutput{
@@ -792,6 +1033,7 @@ func (h *Hub) Inspect(ctx context.Context, in InspectInput) (InspectOutput, erro
 		Screen:      displayScreen,
 		ScreenHash:  hash,
 		Alert:       alert,
+		Timeline:    timeline,
 		HandoffNote: strings.TrimSpace(in.HandoffNote),
 		TaskStatus:  taskStatus,
 		Stopped:     stopped,
@@ -881,17 +1123,22 @@ func (h *Hub) IngestHookEvent(ctx context.Context, ev HookEvent) (string, error)
 		return "", err
 	}
 	payload, _ := json.Marshal(map[string]any{"source": "hook", "state": st, "detail": ev.Detail})
-	_, _, _ = h.store.AppendEvent(ctx, store.Event{
+	hookEv, _, _ := h.store.AppendEvent(ctx, store.Event{
 		SessionID:   sess.ID,
 		TaskID:      sess.TaskID,
 		Kind:        "hook_" + string(st),
 		PayloadJSON: string(payload),
 	})
+	if d := strings.TrimSpace(ev.Detail); d != "" {
+		h.setSessionProgress(sess.ID, d)
+	}
 	h.broadcast(Signal{
+		Seq:       hookEv.Seq,
 		SessionID: sess.ID,
 		TaskID:    sess.TaskID,
 		State:     st,
 		Detail:    strings.TrimSpace(ev.Detail),
+		Progress:  h.getSessionProgress(sess.ID),
 	})
 	return sess.ID, nil
 }
@@ -1092,8 +1339,58 @@ func toSessionSummary(s store.Session) SessionSummary {
 		Title:      s.Title,
 		Cwd:        s.Cwd,
 		State:      s.State,
+		UpdatedAt:  s.UpdatedAt.UnixMilli(),
 		ScreenHash: s.ScreenHash,
 		AttachCmd:  s.AttachCmd,
+	}
+}
+
+func (h *Hub) sessionTimeline(ctx context.Context, sessionID string, limit int) []TimelineEntry {
+	events, err := h.store.ListSessionEvents(ctx, sessionID, limit)
+	if err != nil || len(events) == 0 {
+		return nil
+	}
+	out := make([]TimelineEntry, 0, len(events))
+	for _, ev := range events {
+		out = append(out, TimelineEntry{
+			Seq:       ev.Seq,
+			Kind:      ev.Kind,
+			Summary:   summarizeTimelineEvent(ev),
+			CreatedAt: ev.CreatedAt.UnixMilli(),
+		})
+	}
+	return out
+}
+
+func summarizeTimelineEvent(ev store.Event) string {
+	var m map[string]any
+	_ = json.Unmarshal([]byte(ev.PayloadJSON), &m)
+	str := func(k string) string {
+		if v, ok := m[k].(string); ok {
+			return strings.TrimSpace(v)
+		}
+		return ""
+	}
+	switch ev.Kind {
+	case "session_started":
+		return summarizeTitle(str("prompt"), "started "+str("worker"))
+	case "user_sent":
+		return "sent: " + summarizeTitle(str("text"), "(message)")
+	case "approval_resolved":
+		return "approval: " + str("decision")
+	default:
+		st := str("state")
+		dt := str("detail")
+		if dt != "" && st != "" {
+			return st + " — " + summarizeTitle(dt, dt)
+		}
+		if dt != "" {
+			return summarizeTitle(dt, dt)
+		}
+		if st != "" {
+			return st
+		}
+		return ev.Kind
 	}
 }
 

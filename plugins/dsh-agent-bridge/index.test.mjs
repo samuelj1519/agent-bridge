@@ -1,0 +1,212 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+import {
+  normalizeDaemonUrl,
+  parseWatchArgs,
+  parseApproveArgs,
+  formatCompactFleet,
+  WatchCoordinator,
+  parseSSEStream,
+  isOwnerPeer,
+  matchesWorkspacePath,
+} from './index.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+test('normalizeDaemonUrl allows loopback and rejects remote hosts', () => {
+  assert.equal(normalizeDaemonUrl('http://127.0.0.1:4792/'), 'http://127.0.0.1:4792');
+  assert.equal(normalizeDaemonUrl('http://localhost:4792'), 'http://localhost:4792');
+  assert.equal(normalizeDaemonUrl('http://[::1]:4792'), 'http://[::1]:4792');
+  assert.throws(() => normalizeDaemonUrl('http://192.168.1.5:4792'), /loopback/);
+  assert.throws(() => normalizeDaemonUrl('https://evil.example.com'), /loopback/);
+  assert.equal(isOwnerPeer({ principal: { kind: 'owner' } }), true);
+  assert.equal(isOwnerPeer({ principal: { kind: 'guest' } }), false);
+  assert.equal(isOwnerPeer(null), false);
+  assert.equal(matchesWorkspacePath('/repo/app', '/repo/app'), true);
+  assert.equal(matchesWorkspacePath('/repo/app/sub', '/repo/app'), true);
+  assert.equal(matchesWorkspacePath('/repo/app.worktrees/feat', '/repo/app'), true);
+  assert.equal(matchesWorkspacePath('/repo/app2', '/repo/app'), false);
+  assert.equal(matchesWorkspacePath('/repo/friday', '/repo/agent-bridge'), false);
+});
+
+test('parseWatchArgs and parseApproveArgs handle shorthand and invalid forms', () => {
+  assert.deepEqual(parseWatchArgs(''), { action: 'status' });
+  assert.deepEqual(parseWatchArgs('active task-1'), { action: 'set', mode: 'active', taskId: 'task-1' });
+  assert.deepEqual(parseWatchArgs('task-9'), { action: 'set', mode: 'active', taskId: 'task-9' });
+  assert.deepEqual(parseWatchArgs('off'), { action: 'set', mode: 'off', taskId: '' });
+
+  assert.deepEqual(parseApproveArgs('once s-1'), { decision: 'approve_once', sessionId: 's-1' });
+  assert.deepEqual(parseApproveArgs('s-1 session'), { decision: 'approve_session', sessionId: 's-1' });
+  assert.deepEqual(parseApproveArgs('deny'), { decision: 'deny', sessionId: '' });
+  assert.ok(parseApproveArgs('').error);
+});
+
+test('WatchCoordinator defaults to quiet inject and keeps approvals strictly user-only', async () => {
+  const injected = [];
+  const followups = [];
+  const fakeAgent = {
+    id: 'dsh-1',
+    session: { meta: {} },
+    inject: async (msg) => {
+      assert.equal(msg.role, 'user');
+      assert.ok(typeof msg.id === 'string' && msg.id.length > 0);
+      injected.push(msg.content[0].text);
+    },
+    followup: async (msg) => {
+      assert.equal(msg.role, 'user');
+      assert.ok(typeof msg.id === 'string' && msg.id.length > 0);
+      followups.push(msg.content[0].text);
+    },
+  };
+
+  let clock = 100000;
+  let mockSessions = [
+    { id: 's-1', task_id: 'task-a', state: 'idle' },
+    { id: 's-2', task_id: 'task-a', state: 'working' },
+  ];
+
+  const coord = new WatchCoordinator({
+    defaultMode: 'quiet',
+    coalesceMs: 1,
+    cooldownMs: 15000,
+    maxAutoWakeups: 3,
+    now: () => clock,
+    fetchStatus: async () => ({ tasks: [], sessions: mockSessions }),
+    getLiveAgents: () => [fakeAgent],
+  });
+
+  // 1. Default quiet mode only calls inject, never followup.
+  coord.enqueueSignal({ session_id: 's-1', task_id: 'task-a', state: 'idle', detail: 'done step 1' });
+  await coord.flush();
+  assert.equal(injected.length, 1);
+  assert.equal(followups.length, 0);
+
+  // 2. Active mode NEVER wakes agent for needs_approval (user-only guard).
+  coord.setPolicy('dsh-1', { mode: 'active', taskId: 'task-a' });
+  coord.enqueueSignal({ session_id: 's-2', task_id: 'task-a', state: 'needs_approval', detail: 'Allow rm?' });
+  await coord.flush();
+  assert.equal(followups.length, 0);
+  assert.equal(injected.length, 2);
+  assert.match(injected[1], /awaiting human approval/);
+
+  // 3. Barrier does not fire while s-2 is still working.
+  coord.enqueueSignal({ session_id: 's-1', task_id: 'task-a', state: 'idle' });
+  await coord.flush();
+  assert.equal(followups.length, 0);
+
+  // 4. Barrier fires followup once all sessions in task-a settle.
+  mockSessions = [
+    { id: 's-1', task_id: 'task-a', state: 'idle' },
+    { id: 's-2', task_id: 'task-a', state: 'idle' },
+  ];
+  coord.enqueueSignal({ session_id: 's-2', task_id: 'task-a', state: 'idle', detail: 'tests pass' });
+  await coord.flush();
+  assert.equal(followups.length, 1);
+  assert.match(followups[0], /All workers in task task-a have settled/);
+
+  // 5. Cooldown suppresses rapid second wakeup within 15s (falls back to inject).
+  clock += 5000;
+  coord.enqueueSignal({ session_id: 's-2', task_id: 'task-a', state: 'failed', detail: 'boom' });
+  await coord.flush();
+  assert.equal(followups.length, 1);
+
+  // 6. Circuit breaker pauses auto-watch after maxAutoWakeups unattended wakeups.
+  clock += 20000;
+  coord.enqueueSignal({ session_id: 's-2', task_id: 'task-a', state: 'failed', detail: 'boom 2' });
+  await coord.flush();
+  clock += 20000;
+  coord.enqueueSignal({ session_id: 's-2', task_id: 'task-a', state: 'failed', detail: 'boom 3' });
+  await coord.flush();
+  assert.equal(followups.length, 3);
+
+  clock += 20000;
+  coord.enqueueSignal({ session_id: 's-2', task_id: 'task-a', state: 'failed', detail: 'boom 4' });
+  await coord.flush();
+  assert.equal(followups.length, 3);
+  assert.equal(coord.getPolicy('dsh-1').mode, 'quiet');
+  assert.match(injected.at(-1), /Auto-watch paused/);
+
+  // 7. Strict taskId scope: an unbound session failure does NOT wake a task-bound watcher.
+  coord.setPolicy('dsh-1', { mode: 'active', taskId: 'task-a' });
+  clock += 20000;
+  coord.enqueueSignal({ session_id: 's-unbound', task_id: '', state: 'failed', detail: 'unrelated' });
+  await coord.flush();
+  assert.equal(followups.length, 3);
+
+  // 8. forgetSession cleans up policy and active task ownership.
+  coord.forgetSession('dsh-1');
+  assert.deepEqual(coord.snapshotConfig('dsh-1').activeTasks, {});
+
+  coord.dispose();
+});
+
+test('parseSSEStream decodes id, event, and data frames incrementally', async () => {
+  const chunks = [
+    ': connected\n\nid: 42\nevent: update\n',
+    'data: {"seq":42,"session_id":"s-1","state":"idle"}\n\n',
+  ];
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const c of chunks) controller.enqueue(new TextEncoder().encode(c));
+      controller.close();
+    },
+  });
+  const frames = [];
+  for await (const frame of parseSSEStream(stream)) {
+    frames.push(frame);
+  }
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].id, '42');
+  assert.equal(frames[0].event, 'update');
+  assert.equal(JSON.parse(frames[0].data).state, 'idle');
+});
+
+test('bundle manifest, locales, icon, and client.js syntax are valid', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+  assert.equal(pkg.name, '@local/dsh-agent-bridge');
+  assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml');
+  assert.equal(pkg.exports['./client'], './client.js');
+
+  for (const loc of ['en.json', 'zh.json']) {
+    const data = JSON.parse(fs.readFileSync(path.join(__dirname, 'locale', loc), 'utf8'));
+    assert.ok(data.meta?.title);
+    assert.ok(data.meta?.description);
+    assert.equal(data.meta?.detail, 'docs/DETAIL.md');
+  }
+  assert.ok(fs.existsSync(path.join(__dirname, 'docs', 'DETAIL.md')));
+  const svg = fs.readFileSync(path.join(__dirname, 'icon.svg'), 'utf8');
+  assert.ok(svg.includes('<svg') && svg.includes('</svg>'));
+
+  // Compile-check client.js and verify it registers with window.__ModuleLoader__.load.
+  const clientSrc = fs.readFileSync(path.join(__dirname, 'client.js'), 'utf8');
+  let registered = null;
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(entry) { registered = entry; },
+      },
+    },
+  };
+  vm.runInNewContext(clientSrc, sandbox, { filename: 'client.js' });
+  assert.equal(registered?.id, '@local/dsh-agent-bridge');
+  assert.equal(typeof registered?.factory, 'function');
+
+  // Verify formatCompactFleet renders sorted sessions cleanly.
+  const text = formatCompactFleet(
+    {
+      managers: ['herdr-core@0.1.20'],
+      tasks: [{ id: 'task-1' }],
+      sessions: [
+        { id: 's-work', worker: 'codex', manager: 'herdr-core', state: 'working', progress: 'go test' },
+        { id: 's-app', worker: 'agy', manager: 'rex', state: 'needs_approval', alert: { summary: 'Run rm?' } },
+      ],
+    },
+    { mode: 'quiet', taskId: '' },
+  );
+  assert.ok(text.indexOf('s-app') < text.indexOf('s-work'));
+});

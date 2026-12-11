@@ -74,7 +74,13 @@ func startFakeHerdr(t *testing.T) (string, func(map[string]any)) {
 				case "agent.start", "agent.prompt", "agent.send_keys":
 					result = map[string]any{"type": "ok"}
 				case "agent.read":
-					result = map[string]any{"text": "Allow tool run?\n› 1. Allow\n  2. Deny"}
+					result = map[string]any{
+						"type": "pane_read",
+						"read": map[string]any{
+							"pane_id": "w2B:p1",
+							"text":    "Allow tool run?\n› 1. Allow\n  2. Deny",
+						},
+					}
 				case "events.subscribe":
 					_ = writeLine(c, map[string]any{"id": req.ID, "result": map[string]any{"type": "subscription_started"}})
 					mu.Lock()

@@ -524,6 +524,49 @@ func (s *Store) ListEventsSince(ctx context.Context, afterSeq int64, limit int) 
 	return out, nil
 }
 
+// ListSessionEvents returns up to limit most recent events for sessionID ordered chronologically.
+func (s *Store) ListSessionEvents(ctx context.Context, sessionID string, limit int) ([]Event, error) {
+	if limit <= 0 {
+		limit = 15
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT seq, session_id, task_id, kind, payload_json, idempotency_key, created_at
+		FROM (
+			SELECT seq, session_id, task_id, kind, payload_json, idempotency_key, created_at
+			FROM events
+			WHERE session_id = ?
+			ORDER BY seq DESC
+			LIMIT ?
+		)
+		ORDER BY seq ASC`, sessionID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list session events %s: %w", sessionID, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []Event
+	for rows.Next() {
+		ev, err := scanEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate session events: %w", err)
+	}
+	return out, nil
+}
+
+// MaxEventSeq returns the highest sequence number currently stored in events (0 when empty).
+func (s *Store) MaxEventSeq(ctx context.Context) (int64, error) {
+	var maxSeq sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(seq) FROM events`).Scan(&maxSeq); err != nil {
+		return 0, fmt.Errorf("max event seq: %w", err)
+	}
+	return maxSeq.Int64, nil
+}
+
 func (s *Store) getEventByIdempotencyKey(ctx context.Context, key string) (Event, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT seq, session_id, task_id, kind, payload_json, idempotency_key, created_at

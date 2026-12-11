@@ -115,6 +115,16 @@ func ResolveApprovalKeys(_ Profile, decision, screen string) ([]string, bool) {
 	}
 	tail := TailLines(screen, 6)
 	if !ynPromptPattern.MatchString(tail) {
+		switch norm {
+		case "approve_once", "allow", "yes":
+			if pressEnterContinuePattern.MatchString(tail) {
+				return []string{"enter"}, true
+			}
+		case "deny", "reject", "no":
+			if (pressEnterContinuePattern.MatchString(tail) || oauthURLPattern.MatchString(screen)) && escHintPattern.MatchString(tail) {
+				return []string{"esc"}, true
+			}
+		}
 		return nil, false
 	}
 	lowerTail := strings.ToLower(tail)
@@ -149,6 +159,9 @@ func resolveMenuKeys(norm string, opts []menuOption, screen string) ([]string, b
 				return []string{opt.num, "enter"}, true
 			}
 		}
+		if pressEnterContinuePattern.MatchString(tail) {
+			return []string{"enter"}, true
+		}
 		return nil, false
 
 	case "approve_session", "allow_session", "always":
@@ -167,7 +180,9 @@ func resolveMenuKeys(norm string, opts []menuOption, screen string) ([]string, b
 		return nil, false
 
 	case "deny", "reject", "no":
-		if escHintPattern.MatchString(tail) {
+		// Only honor "esc to cancel" when an actual approval menu or interactive prompt is visible on screen;
+		// a plain running-command status bar ("esc to cancel") without prompt cues must not trigger Esc.
+		if (len(opts) > 0 || pressEnterContinuePattern.MatchString(tail) || oauthURLPattern.MatchString(screen)) && escHintPattern.MatchString(tail) {
 			return []string{"esc"}, true
 		}
 		for _, opt := range opts {
@@ -389,4 +404,130 @@ func buildFailureAlert(cleanedScreen string, exitCode *int, nativeHint string) *
 			"or attach natively to troubleshoot",
 		},
 	}
+}
+
+var (
+	pressEnterContinuePattern = regexp.MustCompile(`(?i)\bpress\s+enter\s+to\s+(continue|confirm)\b`)
+	approvalCuePattern        = regexp.MustCompile(`(?i)(do you want|allow|approve|trust|permission|confirm|press enter to (confirm|continue))`)
+	oauthURLPattern           = regexp.MustCompile(`https?://[^\s]+(?:oauth|authorize|login|device|auth)[^\s]*`)
+)
+
+// DetectInteractiveState inspects cleaned terminal output to catch interactive approval,
+// trust, or login prompts when the underlying manager still reports idle/working/starting.
+func DetectInteractiveState(raw string) (manager.State, *AlertCard) {
+	cleaned := CleanScreen(raw, 25)
+	if cleaned == "" {
+		return "", nil
+	}
+	tail := TailLines(cleaned, 10)
+	bottom := TailLines(cleaned, 6)
+
+	// 1. OAuth / browser login flow (e.g. Codex `https://auth.openai.com/oauth/authorize?...`).
+	if authURL := extractWrappedAuthURL(cleaned); authURL != "" {
+		return manager.StateNeedsInput, &AlertCard{
+			Kind:        "input_required",
+			Category:    "auth_login",
+			Summary:     "等待浏览器登录认证（可点击下方链接完成登录）",
+			Excerpt:     tail,
+			Suggestions: []string{authURL},
+		}
+	}
+
+	// 2. Numbered approval / trust menu with explicit confirmation cue.
+	opts := parseBottomMenuOptions(cleaned)
+	if len(opts) >= 2 && (approvalCuePattern.MatchString(tail) || escHintPattern.MatchString(tail)) {
+		return manager.StateNeedsApproval, ExtractAlert(manager.StateNeedsApproval, cleaned, nil, "")
+	}
+
+	// 3. Explicit [y/n], (y/n), [y/a/n] prompt in bottom 6 lines.
+	if ynPromptPattern.MatchString(bottom) {
+		return manager.StateNeedsApproval, ExtractAlert(manager.StateNeedsApproval, cleaned, nil, "")
+	}
+
+	// 4. Explicit "Press enter to continue" confirmation prompt.
+	if pressEnterContinuePattern.MatchString(bottom) {
+		return manager.StateNeedsApproval, &AlertCard{
+			Kind:        "approval_required",
+			Summary:     "等待确认继续（Press enter to continue）",
+			Excerpt:     tail,
+			Suggestions: []string{"approve_once (enter)", "deny (esc)"},
+		}
+	}
+
+	return "", nil
+}
+
+// extractWrappedAuthURL rejoins terminal-wrapped OAuth/login URLs (where TUI hard-wraps at column width).
+func extractWrappedAuthURL(cleaned string) string {
+	lines := strings.Split(cleaned, "\n")
+	for i, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		idx := strings.Index(line, "https://")
+		if idx == -1 {
+			idx = strings.Index(line, "http://")
+		}
+		if idx == -1 {
+			continue
+		}
+		url := strings.Fields(line[idx:])[0]
+		// Append subsequent wrapped continuation lines that have no spaces and look like URL fragments.
+		for j := i + 1; j < len(lines); j++ {
+			next := strings.TrimSpace(lines[j])
+			if next == "" || strings.ContainsAny(next, " \t") {
+				break
+			}
+			if strings.HasPrefix(next, "http://") || strings.HasPrefix(next, "https://") {
+				break
+			}
+			url += next
+		}
+		if oauthURLPattern.MatchString(url) {
+			return url
+		}
+	}
+	return ""
+}
+
+// ExtractProgressLine returns the last meaningful single-line status snippet from raw terminal output.
+func ExtractProgressLine(raw string) string {
+	cleaned := CleanScreen(raw, 20)
+	if cleaned == "" {
+		return ""
+	}
+	lines := strings.Split(cleaned, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" || isDecorativeOrPromptLine(line) {
+			continue
+		}
+		runes := []rune(line)
+		if len(runes) > 96 {
+			return string(runes[:95]) + "…"
+		}
+		return line
+	}
+	return ""
+}
+
+func isDecorativeOrPromptLine(line string) bool {
+	if line == "$" || line == "%" || line == ">" || line == "❯" || line == "▸" || line == "#" {
+		return true
+	}
+	lower := strings.ToLower(line)
+	if strings.Contains(lower, "? for shortcuts") ||
+		strings.Contains(lower, "? shortcuts") ||
+		strings.HasPrefix(lower, "esc to cancel") ||
+		strings.HasPrefix(lower, "enter/esc latest") ||
+		strings.Contains(lower, "auto · gemini") {
+		return true
+	}
+	for _, r := range line {
+		switch r {
+		case '─', '━', '═', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼', '│', '┃', '╭', '╮', '╯', '╰', '-', '=', '_', '*', '·', ' ', '\t':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }

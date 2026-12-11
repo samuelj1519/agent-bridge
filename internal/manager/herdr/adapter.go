@@ -176,7 +176,11 @@ func (a *Adapter) ReadScreen(ctx context.Context, sess manager.Session, lines in
 	}, &res); err != nil {
 		return manager.ScreenSnapshot{}, err
 	}
-	cleaned := worker.CleanScreen(res.Text, lines)
+	rawText := res.Text
+	if res.Read != nil && res.Read.Text != "" {
+		rawText = res.Read.Text
+	}
+	cleaned := worker.CleanScreen(rawText, lines)
 	return manager.ScreenSnapshot{
 		Text:       cleaned,
 		ScreenHash: manager.HashScreen(cleaned),
@@ -510,7 +514,11 @@ type agentInfo struct {
 }
 
 type paneReadResult struct {
+	Type string `json:"type"`
 	Text string `json:"text"`
+	Read *struct {
+		Text string `json:"text"`
+	} `json:"read"`
 }
 
 type subEnvelope struct {

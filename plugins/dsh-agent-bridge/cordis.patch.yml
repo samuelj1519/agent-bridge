@@ -1,0 +1,27 @@
+- insert:
+    - id: mcp-agent-bridge
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: agent-bridge
+        transport: streamable-http
+        url: http://127.0.0.1:4792/mcp
+        toolCallTimeoutMs: 130000
+        failOnStartupError: false
+        headers:
+          Authorization: !!js >-
+            (() => {
+              const fs = process.getBuiltinModule('node:fs');
+              const os = process.getBuiltinModule('node:os');
+              const path = process.getBuiltinModule('node:path');
+              try {
+                const token = fs.readFileSync(path.join(os.homedir(), '.agent-bridge', 'token'), 'utf8').trim();
+                return token ? `Bearer ${token}` : '';
+              } catch {
+                return '';
+              }
+            })()
+    - id: agent-bridge-plugin
+      name: '@local/dsh-agent-bridge'
+      config:
+        daemonUrl: http://127.0.0.1:4792
+        defaultWatchMode: quiet
